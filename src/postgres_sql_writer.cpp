@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
@@ -2704,48 +2705,73 @@ string PostgresSQLWriter::WriteOrderingKey(const ParsedExpression &expr) {
 	return WriteExpression(expr);
 }
 
-//! The select-list entry an ORDER BY key refers to (a position or an alias), nullptr if it does not refer to one or
-//! if the entry cannot be determined ("is_reference" is set then)
-static optional_ptr<const ParsedExpression>
-PostgresOrderedSelectEntry(const ParsedExpression &key, const vector<unique_ptr<ParsedExpression>> &select_list,
-                           bool &is_reference) {
-	is_reference = false;
+//! A result column an ORDER BY key refers to by position or by alias - identified by its position in the result, by the
+//! select-list entry producing it, or by both: a star in the select list hides which entry produces which position
+struct PostgresOrderedColumn {
+	//! the select-list entry producing the column, nullptr if the column is one a star expands to
+	optional_ptr<const ParsedExpression> entry;
+	//! the 1-based position of the column in the result, invalid if a star precedes the entry
+	optional_idx position;
+};
+
+//! The index of the first star of a select list, its size if there is none - only the entries before it are at the
+//! result position matching their index
+static idx_t PostgresFirstStar(const vector<unique_ptr<ParsedExpression>> &select_list) {
+	for (idx_t i = 0; i < select_list.size(); i++) {
+		if (select_list[i]->GetExpressionClass() == ExpressionClass::STAR) {
+			return i;
+		}
+	}
+	return select_list.size();
+}
+
+//! The result column an ORDER BY key refers to - false if the key is not a position or an alias but an expression
+static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
+                                        const vector<unique_ptr<ParsedExpression>> &select_list,
+                                        PostgresOrderedColumn &column) {
+	auto first_star = PostgresFirstStar(select_list);
 	if (key.GetExpressionClass() == ExpressionClass::CONSTANT) {
 		auto value = key.Cast<ConstantExpression>().GetLiteral().ToValue();
 		if (!value.type().IsIntegral()) {
-			return nullptr;
+			return false;
 		}
-		is_reference = true;
 		auto position = value.GetValue<int64_t>();
-		for (auto &entry : select_list) {
-			if (entry->GetExpressionClass() == ExpressionClass::STAR) {
-				// the position refers to an expanded column
-				return nullptr;
-			}
+		if (position < 1 || (first_star == select_list.size() && position > static_cast<int64_t>(select_list.size()))) {
+			// DuckDB raises the error
+			throw PostgresPushdownNotSupported("ORDER BY position out of range");
 		}
-		if (position < 1 || position > static_cast<int64_t>(select_list.size())) {
-			return nullptr;
+		column.position = static_cast<idx_t>(position);
+		if (column.position.GetIndex() <= first_star) {
+			column.entry = select_list[column.position.GetIndex() - 1].get();
 		}
-		return select_list[static_cast<idx_t>(position - 1)].get();
+		return true;
 	}
-	if (key.GetExpressionClass() == ExpressionClass::COLUMN_REF && !key.Cast<ColumnRefExpression>().IsQualified()) {
-		auto &name = key.Cast<ColumnRefExpression>().GetColumnName();
-		for (auto &entry : select_list) {
-			if (!entry->GetAlias().empty() && entry->GetAlias() == name) {
-				is_reference = true;
-				return entry.get();
-			}
-		}
-		for (auto &entry : select_list) {
-			// a result column named after the column it selects
-			if (entry->GetAlias().empty() && entry->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
-			    entry->Cast<ColumnRefExpression>().GetColumnName() == name) {
-				is_reference = true;
-				return entry.get();
-			}
+	if (key.GetExpressionClass() != ExpressionClass::COLUMN_REF || key.Cast<ColumnRefExpression>().IsQualified()) {
+		return false;
+	}
+	auto &name = key.Cast<ColumnRefExpression>().GetColumnName();
+	optional_idx index;
+	for (idx_t i = 0; i < select_list.size() && !index.IsValid(); i++) {
+		if (!select_list[i]->GetAlias().empty() && select_list[i]->GetAlias() == name) {
+			index = i;
 		}
 	}
-	return nullptr;
+	for (idx_t i = 0; i < select_list.size() && !index.IsValid(); i++) {
+		// a result column named after the column it selects
+		auto &entry = *select_list[i];
+		if (entry.GetAlias().empty() && entry.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    entry.Cast<ColumnRefExpression>().GetColumnName() == name) {
+			index = i;
+		}
+	}
+	if (!index.IsValid()) {
+		return false;
+	}
+	column.entry = select_list[index.GetIndex()].get();
+	if (index.GetIndex() < first_star) {
+		column.position = index.GetIndex() + 1;
+	}
+	return true;
 }
 
 //! The leftmost SELECT of a set operation, which determines the names and types of its result columns
@@ -2769,11 +2795,8 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 	optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list;
 	bool is_select = node && node->type == QueryNodeType::SELECT_NODE;
 	bool has_distinct = false;
-	// the result types of the leftmost SELECT of a set operation - its scope is not active anymore
-	vector<LogicalType> leftmost_types;
-	optional_ptr<const SelectNode> leftmost;
 	if (node) {
-		leftmost = PostgresLeftmostSelect(*node);
+		auto leftmost = PostgresLeftmostSelect(*node);
 		if (leftmost) {
 			select_list = &leftmost->select_list;
 		}
@@ -2781,85 +2804,79 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 			has_distinct = has_distinct || modifier->type == ResultModifierType::DISTINCT_MODIFIER;
 		}
 	}
-	// the type of a select-list entry - binding the whole SELECT also determines the types of aggregates and
-	// GROUPING() entries
-	bool types_inferred = false;
-	auto entry_type = [&](const ParsedExpression &entry) {
-		if (!types_inferred) {
-			types_inferred = true;
-			bool has_star = false;
-			for (auto &select_entry : *select_list) {
-				has_star = has_star || select_entry->GetExpressionClass() == ExpressionClass::STAR;
+	// the type of a result column - binding the whole query also expands its stars and determines the types of
+	// aggregates and GROUPING() entries
+	bool result_types_inferred = false;
+	vector<LogicalType> result_types;
+	auto column_type = [&](const PostgresOrderedColumn &column) {
+		if (column.position.IsValid()) {
+			if (!result_types_inferred) {
+				result_types_inferred = true;
+				result_types = InferQueryTypes(*node);
 			}
-			if (!has_star) {
-				leftmost_types = InferQueryTypes(*leftmost);
-			}
-		}
-		for (idx_t i = 0; i < select_list->size() && i < leftmost_types.size(); i++) {
-			if ((*select_list)[i].get() == &entry) {
-				return leftmost_types[i];
+			if (column.position.GetIndex() <= result_types.size()) {
+				return result_types[column.position.GetIndex() - 1];
 			}
 		}
-		return is_select ? InferType(entry) : LogicalType(LogicalType::INVALID);
+		// the query cannot be bound on its own (e.g. a correlated column reference), or a star precedes the entry
+		return column.entry && is_select ? InferType(*column.entry) : LogicalType(LogicalType::INVALID);
+	};
+	// a result column is ordered by its position / alias ("key") - unless the collation has to be pinned, which
+	// requires ordering by the expression producing it
+	auto write_column = [&](const string &key, const PostgresOrderedColumn &column) -> string {
+		if (catalog.HasBinaryCollation() && column.entry) {
+			return key;
+		}
+		auto type = column_type(column);
+		if (!column.entry && type.id() == LogicalTypeId::INVALID) {
+			// out of range, or the type of the column a star expands to cannot be determined - DuckDB decides
+			throw PostgresPushdownNotSupported("ORDER BY position that cannot be resolved");
+		}
+		if (catalog.HasBinaryCollation() || PostgresGetStringOrdering(type) == PostgresStringOrdering::NONE) {
+			return key;
+		}
+		if (!is_select || has_distinct || !column.entry) {
+			// a set operation can only be ordered by its result columns, with DISTINCT the ORDER BY expressions must
+			// appear in the select list, and a column a star expands to has no expression - none can pin the collation
+			throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
+		}
+		return WriteOrderedOperand(WriteExpression(*column.entry), type);
 	};
 	string result;
 	for (auto &order : orders) {
 		auto order_type = config.ResolveOrder(context, order.type);
 		auto null_order = config.ResolveNullOrder(context, order_type, order.null_order);
+		auto &expr = *order.expression;
 		vector<string> keys;
-		if (order.expression->GetExpressionClass() == ExpressionClass::STAR) {
+		PostgresOrderedColumn column;
+		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
 			// ORDER BY ALL - order by all select-list positions
-			if (!select_list || !is_select) {
-				throw PostgresPushdownNotSupported("ORDER BY ALL without a select list");
+			if (!select_list || !is_select || PostgresFirstStar(*select_list) != select_list->size()) {
+				throw PostgresPushdownNotSupported("ORDER BY ALL without a star-free select list");
 			}
 			for (idx_t i = 0; i < select_list->size(); i++) {
-				auto &entry = *(*select_list)[i];
-				if (catalog.HasBinaryCollation()) {
-					keys.push_back(to_string(i + 1));
-					continue;
-				}
-				auto type = entry.GetExpressionClass() == ExpressionClass::STAR ? LogicalType(LogicalType::INVALID)
-				                                                                : entry_type(entry);
-				if (PostgresGetStringOrdering(type) == PostgresStringOrdering::NONE) {
-					keys.push_back(to_string(i + 1));
-				} else if (has_distinct || entry.GetExpressionClass() == ExpressionClass::STAR) {
-					throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
-				} else {
-					// a position cannot be combined with a collation - order by the expression
-					keys.push_back(WriteOrderedOperand(WriteExpression(entry), type));
-				}
+				keys.push_back(write_column(to_string(i + 1), PostgresOrderedColumn {(*select_list)[i].get(), i + 1}));
 			}
+		} else if (select_list && PostgresTryGetOrderedColumn(expr, *select_list, column)) {
+			keys.push_back(write_column(WriteOrderingKey(expr), column));
 		} else if (catalog.HasBinaryCollation()) {
-			keys.push_back(WriteOrderingKey(*order.expression));
+			keys.push_back(WriteOrderingKey(expr));
 		} else if (!node) {
 			// window / aggregate ORDER BY
-			keys.push_back(WriteOrderedOperand(WriteOrderingKey(*order.expression), InferType(*order.expression)));
+			keys.push_back(WriteOrderedOperand(WriteOrderingKey(expr), InferType(expr)));
 		} else {
-			bool is_reference = false;
-			optional_ptr<const ParsedExpression> entry;
-			if (select_list) {
-				entry = PostgresOrderedSelectEntry(*order.expression, *select_list, is_reference);
-			}
-			if (!is_select && !is_reference) {
+			if (!is_select) {
 				throw PostgresPushdownNotSupported("unsupported ORDER BY of a set operation");
 			}
-			optional_ptr<const ParsedExpression> ordered = is_reference ? entry : order.expression.get();
-			LogicalType ordered_type = LogicalType::INVALID;
-			if (ordered) {
-				ordered_type = is_reference ? entry_type(*ordered) : InferType(*ordered);
-			}
-			auto ordering = PostgresGetStringOrdering(ordered_type);
-			if (ordering == PostgresStringOrdering::NONE) {
-				keys.push_back(WriteOrderingKey(*order.expression));
-			} else if (!is_select || has_distinct) {
-				// a set operation can only be ordered by its result columns, with DISTINCT the ORDER BY expressions
-				// must appear in the select list - neither allows pinning the collation
+			auto type = InferType(expr);
+			if (PostgresGetStringOrdering(type) == PostgresStringOrdering::NONE) {
+				keys.push_back(WriteOrderingKey(expr));
+			} else if (has_distinct) {
+				// with DISTINCT the ORDER BY expressions must appear in the select list - pinning the collation would
+				// change them
 				throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
 			} else {
-				// a position / alias cannot be combined with a collation - order by the referenced expression
-				auto &ordered_expr = *ordered;
-				keys.push_back(WriteOrderedOperand(
-				    is_reference ? WriteExpression(ordered_expr) : WriteOrderingKey(ordered_expr), ordered_type));
+				keys.push_back(WriteOrderedOperand(WriteOrderingKey(expr), type));
 			}
 		}
 		for (auto &key : keys) {
