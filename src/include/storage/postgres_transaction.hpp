@@ -53,8 +53,18 @@ public:
 	}
 	void StageStalenessSignature(PostgresCatalogSet &catalog_set, string signature);
 
+	//! Locks the connection of the transaction for a use that spans more than one request - e.g. a COPY, which
+	//! another scan of the same statement must not interleave with
+	unique_lock<mutex> LockConnection() {
+		return unique_lock<mutex>(connection_lock);
+	}
+
 private:
 	PostgresPoolConnection connection;
+	//! Held while a scan uses the connection, see LockConnection
+	mutex connection_lock;
+	//! Makes starting the transaction on first use atomic
+	mutex transaction_state_lock;
 	PostgresTransactionState transaction_state;
 	AccessMode access_mode;
 	PostgresIsolationLevel isolation_level;

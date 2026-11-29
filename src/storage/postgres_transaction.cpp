@@ -88,6 +88,7 @@ PostgresConnection &PostgresTransaction::GetConnectionWithoutTransaction() {
 
 PostgresConnection &PostgresTransaction::GetConnection() {
 	auto &con = GetConnectionRaw();
+	lock_guard<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		string query = GetBeginTransactionQuery();
@@ -110,12 +111,14 @@ string PostgresTransaction::GetDSN() {
 
 unique_ptr<PostgresResult> PostgresTransaction::Query(const string &query) {
 	auto &con = GetConnectionRaw();
+	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		string transaction_start = GetBeginTransactionQuery();
 		transaction_start += ";\n";
 		return con.Query(GetContext(), transaction_start + query);
 	}
+	guard.unlock();
 	return con.Query(GetContext(), query);
 }
 
@@ -132,12 +135,14 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
 
 vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientContext &context, const string &queries) {
 	auto &con = GetConnectionRaw();
+	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		string transaction_start = GetBeginTransactionQuery();
 		transaction_start += ";\n";
 		return con.ExecuteQueries(context, transaction_start + queries);
 	}
+	guard.unlock();
 	return con.ExecuteQueries(context, queries);
 }
 
