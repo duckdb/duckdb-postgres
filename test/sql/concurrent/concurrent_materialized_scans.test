@@ -1,0 +1,127 @@
+# name: test/sql/concurrent/concurrent_materialized_scans.test
+# description: Test scans that share the connection of the transaction and are initialized in parallel - each recursive CTE re-initializes its scans on its own thread
+# group: [concurrent]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# keep the scans in DuckDB
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+SET threads = 8
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS cms_terms_view, cms_edges_view')
+
+statement ok
+CREATE OR REPLACE TABLE s.cms_terms AS SELECT i AS id, 'term ' || i AS name FROM range(1, 7) t(i)
+
+statement ok
+CREATE OR REPLACE TABLE s.cms_edges AS SELECT i AS from_id, i + 1 AS to_id, 'KIND_OF' AS rel FROM range(1, 6) t(i)
+
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE VIEW cms_terms_view AS SELECT * FROM cms_terms')
+
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE VIEW cms_edges_view AS SELECT * FROM cms_edges')
+
+# scans of a writable database are materialized when there is more than one
+# the macro parameters are compared in WHERE: in a join condition they trigger an assertion of DuckDB when the macro is
+# created (joinside.cpp, the parameter binding belongs to neither side of the join)
+statement ok
+CREATE MACRO cms_paths(rel_a, rel_b) AS TABLE
+WITH RECURSIVE p AS (
+	SELECT from_id, to_id, 1 AS hops FROM (
+		SELECT a.id AS from_id, b.id AS to_id FROM s.cms_terms a JOIN s.cms_edges e ON a.id = e.from_id JOIN s.cms_terms b ON b.id = e.to_id WHERE e.rel <> rel_a
+		UNION ALL
+		SELECT a.id AS from_id, b.id AS to_id FROM s.cms_terms a JOIN s.cms_edges e ON a.id = e.from_id JOIN s.cms_terms b ON b.id = e.to_id WHERE e.rel <> rel_b
+	)
+	UNION ALL
+	SELECT p.from_id, e.to_id, p.hops + 1 FROM p JOIN s.cms_edges e ON e.from_id = p.to_id
+	WHERE p.hops < 3 AND EXISTS (SELECT 1 FROM s.cms_terms t WHERE t.id = e.to_id)
+)
+SELECT * FROM p
+
+loop i 0 5
+
+query I
+SELECT count(*) FROM (
+	FROM cms_paths('R1', 'R2') UNION ALL FROM cms_paths('R3', 'R4') UNION ALL FROM cms_paths('R5', 'R6') UNION ALL
+	FROM cms_paths('R7', 'R8') UNION ALL FROM cms_paths('R9', 'R10') UNION ALL FROM cms_paths('R11', 'R12') UNION ALL
+	FROM cms_paths('R13', 'R14') UNION ALL FROM cms_paths('R15', 'R16') UNION ALL FROM cms_paths('R17', 'R18') UNION ALL
+	FROM cms_paths('R19', 'R20')
+)
+----
+240
+
+endloop
+
+# the same in an explicit transaction that has already written - the scans read its writes
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.cms_edges VALUES (6, 1, 'KIND_OF')
+
+query I
+SELECT count(*) FROM (
+	FROM cms_paths('R1', 'R2') UNION ALL FROM cms_paths('R3', 'R4') UNION ALL FROM cms_paths('R5', 'R6') UNION ALL
+	FROM cms_paths('R7', 'R8') UNION ALL FROM cms_paths('R9', 'R10') UNION ALL FROM cms_paths('R11', 'R12') UNION ALL
+	FROM cms_paths('R13', 'R14') UNION ALL FROM cms_paths('R15', 'R16') UNION ALL FROM cms_paths('R17', 'R18') UNION ALL
+	FROM cms_paths('R19', 'R20')
+)
+----
+360
+
+statement ok
+ROLLBACK
+
+# scans of views are materialized in a read-only database (Postgres reports no pages for a view)
+statement ok
+ATTACH 'dbname=postgresscanner' AS ro (TYPE POSTGRES, READ_ONLY)
+
+statement ok
+CREATE MACRO cms_view_paths(rel_a, rel_b) AS TABLE
+WITH RECURSIVE p AS (
+	SELECT from_id, to_id, 1 AS hops FROM (
+		SELECT a.id AS from_id, b.id AS to_id FROM ro.cms_terms_view a JOIN ro.cms_edges_view e ON a.id = e.from_id JOIN ro.cms_terms_view b ON b.id = e.to_id WHERE e.rel <> rel_a
+		UNION ALL
+		SELECT a.id AS from_id, b.id AS to_id FROM ro.cms_terms_view a JOIN ro.cms_edges_view e ON a.id = e.from_id JOIN ro.cms_terms_view b ON b.id = e.to_id WHERE e.rel <> rel_b
+	)
+	UNION ALL
+	SELECT p.from_id, e.to_id, p.hops + 1 FROM p JOIN ro.cms_edges_view e ON e.from_id = p.to_id
+	WHERE p.hops < 3 AND EXISTS (SELECT 1 FROM ro.cms_terms_view t WHERE t.id = e.to_id)
+)
+SELECT * FROM p
+
+loop i 0 5
+
+query I
+SELECT count(*) FROM (
+	FROM cms_view_paths('R1', 'R2') UNION ALL FROM cms_view_paths('R3', 'R4') UNION ALL FROM cms_view_paths('R5', 'R6') UNION ALL
+	FROM cms_view_paths('R7', 'R8') UNION ALL FROM cms_view_paths('R9', 'R10') UNION ALL FROM cms_view_paths('R11', 'R12') UNION ALL
+	FROM cms_view_paths('R13', 'R14') UNION ALL FROM cms_view_paths('R15', 'R16') UNION ALL FROM cms_view_paths('R17', 'R18') UNION ALL
+	FROM cms_view_paths('R19', 'R20')
+)
+----
+240
+
+endloop
+
+statement ok
+DETACH ro
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW cms_terms_view, cms_edges_view')
+
+statement ok
+DROP TABLE s.cms_terms
+
+statement ok
+DROP TABLE s.cms_edges

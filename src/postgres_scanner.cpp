@@ -399,8 +399,13 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	pg_catalog = &attached_catalog.Get<PostgresCatalog>();
 
 	PostgresPoolConnection pinned_connection;
+	unique_lock<mutex> transaction_connection_lock;
 	if (bind_data.pinned_connection_id > 0) {
 		pinned_connection = pg_catalog->GetConnectionPool().UnpinConnection(bind_data.pinned_connection_id);
+	} else {
+		// the scans of a statement share the connection of the transaction, and DuckDB can initialize them in
+		// parallel (e.g. the scans in different recursive CTEs) - a materializing scan reads its whole COPY here
+		transaction_connection_lock = PostgresTransaction::Get(context, *pg_catalog).LockConnection();
 	}
 	result->SetConnectionSource(std::move(attached_catalog), bind_data.use_transaction, std::move(pinned_connection));
 	PostgresConnection &con = result->GetConnection(context);
