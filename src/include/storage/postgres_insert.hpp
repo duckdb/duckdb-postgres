@@ -37,6 +37,9 @@ public:
 	bool keep_copy_alive = true;
 	//! Whether to use plain INSERTs instead of COPY
 	bool use_plain_inserts = false;
+	//! Whether to buffer the rows and only write them in Finalize - the input re-initializes scans of the database
+	//! while it runs (see ReinitializesPostgresScans), which must not interleave with the writes
+	bool buffer_rows = false;
 
 public:
 	// Source interface
@@ -58,11 +61,10 @@ public:
 	}
 
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
-		if (use_plain_inserts) {
-			return SinkPlain(context, chunk, input);
-		} else {
-			return SinkCopy(context, chunk, input);
+		if (buffer_rows) {
+			return SinkBuffer(context.client, chunk, input.global_state);
 		}
+		return WriteChunk(context.client, chunk, input.global_state);
 	}
 
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
@@ -87,10 +89,20 @@ public:
 
 private:
 	static bool UsePlainInserts(PostgresCatalog &pg_catalog, ClientContext &context);
+	SinkResultType WriteChunk(ClientContext &context, DataChunk &chunk, GlobalSinkState &gstate) const {
+		if (use_plain_inserts) {
+			return SinkPlain(context, chunk, gstate);
+		} else {
+			return SinkCopy(context, chunk, gstate);
+		}
+	}
+	SinkResultType SinkBuffer(ClientContext &context, DataChunk &chunk, GlobalSinkState &gstate) const;
+	//! Writes the rows buffered by SinkBuffer
+	void WriteBufferedRows(ClientContext &context, GlobalSinkState &gstate) const;
 	unique_ptr<GlobalSinkState> GetGlobalSinkStateCopy(ClientContext &context) const;
 	unique_ptr<GlobalSinkState> GetGlobalSinkStatePlain(ClientContext &context) const;
-	SinkResultType SinkCopy(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const;
-	SinkResultType SinkPlain(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const;
+	SinkResultType SinkCopy(ClientContext &context, DataChunk &chunk, GlobalSinkState &gstate) const;
+	SinkResultType SinkPlain(ClientContext &context, DataChunk &chunk, GlobalSinkState &gstate) const;
 	SinkFinalizeType FinalizeCopy(Pipeline &pipeline, Event &event, ClientContext &context,
 	                              OperatorSinkFinalizeInput &input) const;
 	SinkFinalizeType FinalizePlain(Pipeline &pipeline, Event &event, ClientContext &context,

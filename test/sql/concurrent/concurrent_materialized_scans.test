@@ -117,8 +117,71 @@ endloop
 statement ok
 DETACH ro
 
+# a write into the database whose input re-initializes scans of it buffers the rows until all of the input is read
+statement ok
+CREATE VIEW cms_all_paths AS SELECT * FROM (
+	FROM cms_paths('R1', 'R2') UNION ALL FROM cms_paths('R3', 'R4') UNION ALL FROM cms_paths('R5', 'R6') UNION ALL
+	FROM cms_paths('R7', 'R8') UNION ALL FROM cms_paths('R9', 'R10') UNION ALL FROM cms_paths('R11', 'R12') UNION ALL
+	FROM cms_paths('R13', 'R14') UNION ALL FROM cms_paths('R15', 'R16') UNION ALL FROM cms_paths('R17', 'R18') UNION ALL
+	FROM cms_paths('R19', 'R20')
+)
+
+statement ok
+CREATE OR REPLACE TABLE s.cms_target (from_id BIGINT, to_id BIGINT, hops INTEGER)
+
+loop i 0 3
+
+statement ok
+DELETE FROM s.cms_target
+
+query I
+INSERT INTO s.cms_target FROM cms_all_paths
+----
+240
+
+query III
+SELECT count(*), count(DISTINCT (from_id, to_id, hops)), sum(hops) FROM s.cms_target
+----
+240	12	440
+
+endloop
+
+statement ok
+CREATE OR REPLACE TABLE s.cms_ctas AS FROM cms_all_paths
+
+query III
+SELECT count(*), count(DISTINCT (from_id, to_id, hops)), sum(hops) FROM s.cms_ctas
+----
+240	12	440
+
+# plain INSERTs instead of COPY
+statement ok
+SET pg_use_text_protocol = true
+
+statement ok
+DELETE FROM s.cms_target
+
+query I
+INSERT INTO s.cms_target FROM cms_all_paths
+----
+240
+
+statement ok
+SET pg_use_text_protocol = false
+
+query III
+SELECT count(*), count(DISTINCT (from_id, to_id, hops)), sum(hops) FROM s.cms_target
+----
+240	12	440
+
 statement ok
 CALL postgres_execute('s', 'DROP VIEW cms_terms_view, cms_edges_view')
+
+statement ok
+DROP TABLE s.cms_target
+
+statement ok
+DROP TABLE s.cms_ctas
 
 statement ok
 DROP TABLE s.cms_terms
