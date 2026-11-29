@@ -2829,6 +2829,11 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		}
 		auto type = column_type(column);
 		if (!column.entry && type.id() == LogicalTypeId::INVALID) {
+			if (catalog.HasBinaryCollation() && result_types.empty()) {
+				// the query cannot be bound on its own (e.g. a correlated subquery) - its type does not matter when the
+				// database orders strings like DuckDB, so the position is kept
+				return key;
+			}
 			// out of range, or the type of the column a star expands to cannot be determined - DuckDB decides
 			throw PostgresPushdownNotSupported("ORDER BY position that cannot be resolved");
 		}

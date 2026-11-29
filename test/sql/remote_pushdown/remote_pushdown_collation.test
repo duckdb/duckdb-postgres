@@ -162,6 +162,19 @@ EXPLAIN SELECT * FROM s.rp_coll WHERE id <= 2 UNION ALL SELECT * FROM s.rp_coll 
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 1 DESC NULLS LAST.*
 
+# positions into a star of a correlated subquery - it cannot be bound on its own, so the types of the columns are unknown
+query III
+SELECT p.g, x.id, x.v FROM (SELECT DISTINCT g FROM s.rp_coll) p, LATERAL (SELECT * FROM s.rp_coll t WHERE t.g = p.g ORDER BY 2 LIMIT 1) x ORDER BY 1
+----
+1	5	A
+2	2	B
+
+query II
+SELECT p.g, x.id FROM (SELECT DISTINCT g FROM s.rp_coll) p, LATERAL (SELECT * FROM s.rp_coll t WHERE t.g = p.g ORDER BY 1 DESC LIMIT 1) x ORDER BY 1
+----
+1	9
+2	10
+
 # positions out of range are DuckDB's binder error
 statement error
 SELECT v FROM s.rp_coll ORDER BY 2
