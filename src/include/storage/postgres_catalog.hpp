@@ -101,6 +101,9 @@ public:
 	//! This is used for e.g. insert queries that have both (1) a scan from a postgres table, and (2) a sink into one
 	static void MaterializePostgresScans(PhysicalOperator &op);
 	static bool IsPostgresScan(const string &name);
+	//! Whether the sub-tree initializes scans of this database again while it runs - a recursive CTE initializes the
+	//! scans of every iteration, on its own thread, so they can use the connection of the transaction at any time
+	bool ReinitializesPostgresScans(const PhysicalOperator &op) const;
 
 	//! Whether or not this is an in-memory Postgres database
 	bool InMemory() override;
