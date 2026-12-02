@@ -24,6 +24,7 @@
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "postgres_logging.hpp"
+#include "postgres_ducklake_stats.hpp"
 #include "postgres_hstore.hpp"
 #include "postgres_oauth.hpp"
 
@@ -150,6 +151,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(postgres_close_pinned_connection_function);
 
 	RegisterHstoreFunctions(loader);
+	RegisterDuckLakeStatsFunctions(loader);
 
 	// Register the new type
 	loader.RegisterSecretType(PostgresSecrets::CreateType());
