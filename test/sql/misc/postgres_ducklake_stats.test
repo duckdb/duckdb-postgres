@@ -3,6 +3,7 @@
 # group: [misc]
 
 require postgres_scanner
+load postgres_scanner
 
 # --- postgres_ducklake_value_sql: numbers ---
 
