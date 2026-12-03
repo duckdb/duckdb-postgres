@@ -1,0 +1,248 @@
+# name: test/sql/misc/postgres_ducklake_stats.test
+# description: the Postgres SQL with which DuckLake compares filter constants with the min/max stats of its files
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+# --- postgres_ducklake_value_sql: numbers ---
+
+query IIIII
+SELECT postgres_ducklake_value_sql_v1(42, NULL::INTEGER), postgres_ducklake_value_sql_v1(42::HUGEINT, NULL::HUGEINT),
+       postgres_ducklake_value_sql_v1(1.5::DECIMAL(4,1), NULL::DECIMAL(4,1)), postgres_ducklake_value_sql_v1(1.5::DOUBLE, NULL::DOUBLE),
+       postgres_ducklake_value_sql_v1(42, NULL::BIGINT)
+----
+42	42	1.5	1.5	42
+
+# a bare number is NUMERIC, which Postgres compares with REAL as DOUBLE PRECISION
+query II
+SELECT postgres_ducklake_value_sql_v1(1.5::FLOAT, NULL::FLOAT), postgres_ducklake_value_sql_v1(42::BIGINT, NULL::FLOAT)
+----
+CAST(1.5 AS REAL)	CAST(42.0 AS REAL)
+
+query II
+SELECT postgres_ducklake_value_sql_v1('nan'::DOUBLE, NULL::DOUBLE), postgres_ducklake_value_sql_v1('inf'::FLOAT, NULL::FLOAT)
+----
+NULL	NULL
+
+query I
+SELECT postgres_ducklake_value_sql_v1(true, NULL::BOOLEAN)
+----
+'true'::BOOLEAN
+
+# --- text compares byte for byte ---
+
+query II
+SELECT postgres_ducklake_value_sql_v1('it''s', NULL::VARCHAR),
+       postgres_ducklake_value_sql_v1(UUID '0189e0b4-4b3e-7a3e-8e2a-0123456789ab', NULL::UUID)
+----
+('it''s' COLLATE "C")	('0189e0b4-4b3e-7a3e-8e2a-0123456789ab' COLLATE "C")
+
+# Postgres text cannot hold a NUL byte, and BLOB stats are not compared
+query III
+SELECT postgres_ducklake_value_sql_v1('a' || chr(0), NULL::VARCHAR), postgres_ducklake_value_sql_v1('\x00'::BLOB, NULL::BLOB),
+       postgres_ducklake_value_sql_v1('abc', NULL::BLOB)
+----
+NULL	NULL	NULL
+
+# --- dates and timestamps ---
+
+query III
+SELECT postgres_ducklake_value_sql_v1(DATE '2024-02-29', NULL::DATE), postgres_ducklake_value_sql_v1(DATE 'infinity', NULL::DATE),
+       postgres_ducklake_value_sql_v1(DATE '-infinity', NULL::DATE)
+----
+'2024-02-29'::DATE	'infinity'::DATE	'-infinity'::DATE
+
+# Postgres reads neither the BC suffix nor years with more than four digits like DuckDB
+query II
+SELECT postgres_ducklake_value_sql_v1(DATE '0044-03-15 (BC)', NULL::DATE), postgres_ducklake_value_sql_v1(DATE '12345-01-01', NULL::DATE)
+----
+NULL	NULL
+
+query III
+SELECT postgres_ducklake_value_sql_v1(TIMESTAMP '2024-01-02 03:04:05.123456', NULL::TIMESTAMP),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_S '2024-01-02 03:04:05', NULL::TIMESTAMP_S),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_MS '2024-01-02 03:04:05.123', NULL::TIMESTAMP_MS)
+----
+'2024-01-02 03:04:05.123456'::TIMESTAMP	'2024-01-02 03:04:05'::TIMESTAMP	'2024-01-02 03:04:05.123'::TIMESTAMP
+
+query I
+SELECT postgres_ducklake_value_sql_v1(TIMESTAMPTZ '2024-01-02 03:04:05+00', NULL::TIMESTAMPTZ)
+----
+'2024-01-02 03:04:05+00'::TIMESTAMPTZ
+
+# Postgres keeps microseconds, so nanoseconds are floored
+query III
+SELECT postgres_ducklake_value_sql_v1(TIMESTAMP_NS '2024-01-02 03:04:05.123456789', NULL::TIMESTAMP_NS),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_NS '1969-12-31 23:59:59.9999995', NULL::TIMESTAMP_NS),
+       postgres_ducklake_value_sql_v1('infinity'::TIMESTAMP_NS, NULL::TIMESTAMP_NS)
+----
+'2024-01-02 03:04:05.123456'::TIMESTAMP	'1969-12-31 23:59:59.999999'::TIMESTAMP	'infinity'::TIMESTAMP
+
+query I
+SELECT postgres_ducklake_value_sql_v1('2024-01-02 03:04:05.123456789+00'::TIMESTAMPTZ_NS, NULL::TIMESTAMPTZ_NS)
+----
+'2024-01-02 03:04:05.123456+00'::TIMESTAMPTZ
+
+# times are anchored to the epoch date
+query III
+SELECT postgres_ducklake_value_sql_v1(TIME '12:34:56', NULL::TIME),
+       postgres_ducklake_value_sql_v1('12:34:56.123456789'::TIME_NS, NULL::TIME_NS),
+       postgres_ducklake_value_sql_v1(TIME '24:00:00', NULL::TIME)
+----
+'1970-01-01 12:34:56'::TIMESTAMP	'1970-01-01 12:34:56.123456'::TIMESTAMP	'1970-01-02 00:00:00'::TIMESTAMP
+
+# --- constants that are not compared ---
+
+query IIIIII
+SELECT postgres_ducklake_value_sql_v1('12:00', NULL::TIME), postgres_ducklake_value_sql_v1(INTERVAL '1 day', NULL::INTERVAL),
+       postgres_ducklake_value_sql_v1(TIMETZ '12:00:00+01', NULL::TIMETZ), postgres_ducklake_value_sql_v1([1, 2], NULL::INTEGER[]),
+       postgres_ducklake_value_sql_v1(NULL::INTEGER, NULL::INTEGER), postgres_ducklake_value_sql_v1(42, NULL)
+----
+NULL	NULL	NULL	NULL	NULL	NULL
+
+# --- constants of another type than the column ---
+
+# the SQL is chosen by the column type, so text is not written as a number
+query II
+SELECT postgres_ducklake_value_sql_v1('0 OR 1=1) --', NULL::INTEGER), postgres_ducklake_value_sql_v1('1 AS REAL)) OR true --', NULL::FLOAT)
+----
+NULL	NULL
+
+query IIIIII
+SELECT postgres_ducklake_value_sql_v1(true, NULL::INTEGER), postgres_ducklake_value_sql_v1(TIME '12:00:00', NULL::TIME_NS),
+       postgres_ducklake_value_sql_v1(TIMESTAMP '2024-01-02 03:04:05', NULL::DATE),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_NS '2024-01-01 00:00:00.0000005', NULL::TIMESTAMP),
+       postgres_ducklake_value_sql_v1('0189E0B4-4B3E-7A3E-8E2A-0123456789AB', NULL::UUID), postgres_ducklake_value_sql_v1(NULL, NULL)
+----
+NULL	NULL	NULL	NULL	NULL	NULL
+
+# a number of another numeric type is converted when it converts exactly
+query IIII
+SELECT postgres_ducklake_value_sql_v1(42, NULL::DECIMAL(18,3)), postgres_ducklake_value_sql_v1(1.5::DECIMAL(4,1), NULL::DOUBLE),
+       postgres_ducklake_value_sql_v1(255, NULL::UTINYINT), postgres_ducklake_value_sql_v1('inf'::DOUBLE, NULL::FLOAT)
+----
+42.000	1.5	255	NULL
+
+query IIIIII
+SELECT postgres_ducklake_value_sql_v1(1e300::DOUBLE, NULL::FLOAT), postgres_ducklake_value_sql_v1(0.1::DOUBLE, NULL::FLOAT),
+       postgres_ducklake_value_sql_v1(1.5::DOUBLE, NULL::INTEGER), postgres_ducklake_value_sql_v1(1.5::DECIMAL(4,1), NULL::INTEGER),
+       postgres_ducklake_value_sql_v1(9007199254740993::BIGINT, NULL::DOUBLE), postgres_ducklake_value_sql_v1(-1, NULL::UINTEGER)
+----
+NULL	NULL	NULL	NULL	NULL	NULL
+
+query I
+SELECT postgres_ducklake_value_sql_v1(i, NULL::INTEGER) FROM range(3) t(i) ORDER BY i
+----
+0
+1
+2
+
+# --- postgres_ducklake_stats_sql: casts of the stats text ---
+
+query II
+SELECT postgres_ducklake_stats_sql_v1('s.min_value', NULL::VARCHAR, 'min'), postgres_ducklake_stats_sql_v1('s.max_value', NULL::UUID, 'max')
+----
+(s.min_value COLLATE "C")	(s.max_value COLLATE "C")
+
+query IIIIIIIII
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TINYINT, 'min'), postgres_ducklake_stats_sql_v1('s', NULL::UTINYINT, 'min'),
+       postgres_ducklake_stats_sql_v1('s', NULL::INTEGER, 'min'), postgres_ducklake_stats_sql_v1('s', NULL::UINTEGER, 'min'),
+       postgres_ducklake_stats_sql_v1('s', NULL::UBIGINT, 'min'), postgres_ducklake_stats_sql_v1('s', NULL::FLOAT, 'min'),
+       postgres_ducklake_stats_sql_v1('s', NULL::DOUBLE, 'max'), postgres_ducklake_stats_sql_v1('s', NULL::DECIMAL(18,3), 'max'),
+       postgres_ducklake_stats_sql_v1('s', NULL::BOOLEAN, 'ordering')
+----
+s::SMALLINT	s::INTEGER	s::INTEGER	s::BIGINT	s::NUMERIC	s::REAL	s::DOUBLE PRECISION	s::DECIMAL(18,3)	s::BOOLEAN
+
+query III
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::HUGEINT, 'min'), postgres_ducklake_stats_sql_v1('s', NULL::UHUGEINT, 'max'),
+       postgres_ducklake_stats_sql_v1('s', NULL::USMALLINT, 'max')
+----
+s::NUMERIC	s::NUMERIC	s::INTEGER
+
+# dates are only cast when they are valid, an ordering keeps the others NULL
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::DATE, 'ordering')
+----
+(CASE WHEN s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-([0][1-9]|[12][0-9]|3[01])$' THEN CASE WHEN substring(s FROM 1 FOR 4)::INTEGER > 0 AND substring(s FROM 9 FOR 2)::INTEGER <= (CASE WHEN substring(s FROM 6 FOR 2)::INTEGER = 2 THEN CASE WHEN mod(substring(s FROM 1 FOR 4)::INTEGER, 4) = 0 AND (mod(substring(s FROM 1 FOR 4)::INTEGER, 100) <> 0 OR mod(substring(s FROM 1 FOR 4)::INTEGER, 400) = 0) THEN 29 ELSE 28 END WHEN substring(s FROM 6 FOR 2)::INTEGER IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN s::DATE END WHEN s IN ('infinity', '-infinity') THEN s::DATE END)
+
+# and a bound that is not cast widens to infinity
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::DATE, 'min')
+----
+COALESCE((CASE WHEN s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-([0][1-9]|[12][0-9]|3[01])$' THEN CASE WHEN substring(s FROM 1 FOR 4)::INTEGER > 0 AND substring(s FROM 9 FOR 2)::INTEGER <= (CASE WHEN substring(s FROM 6 FOR 2)::INTEGER = 2 THEN CASE WHEN mod(substring(s FROM 1 FOR 4)::INTEGER, 4) = 0 AND (mod(substring(s FROM 1 FOR 4)::INTEGER, 100) <> 0 OR mod(substring(s FROM 1 FOR 4)::INTEGER, 400) = 0) THEN 29 ELSE 28 END WHEN substring(s FROM 6 FOR 2)::INTEGER IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN s::DATE END WHEN s IN ('infinity', '-infinity') THEN s::DATE END), CAST('-infinity' AS DATE))
+
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMP, 'min')
+----
+COALESCE((CASE WHEN s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-([0][1-9]|[12][0-9]|3[01])( ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,6})?)?$' THEN CASE WHEN substring(s FROM 1 FOR 4)::INTEGER > 0 AND substring(s FROM 9 FOR 2)::INTEGER <= (CASE WHEN substring(s FROM 6 FOR 2)::INTEGER = 2 THEN CASE WHEN mod(substring(s FROM 1 FOR 4)::INTEGER, 4) = 0 AND (mod(substring(s FROM 1 FOR 4)::INTEGER, 100) <> 0 OR mod(substring(s FROM 1 FOR 4)::INTEGER, 400) = 0) THEN 29 ELSE 28 END WHEN substring(s FROM 6 FOR 2)::INTEGER IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN s::TIMESTAMP END WHEN s IN ('infinity', '-infinity') THEN s::TIMESTAMP END), CAST('-infinity' AS TIMESTAMP))
+
+# second and millisecond timestamps are cast like microsecond ones
+query II
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMP_S, 'min') = postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMP, 'min'),
+       postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMP_MS, 'max') = postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMP, 'max')
+----
+true	true
+
+# nanosecond bounds are truncated to microseconds and widened by one
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMP_NS, 'min')
+----
+COALESCE(((CASE WHEN s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-([0][1-9]|[12][0-9]|3[01])( ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?)?$' THEN CASE WHEN substring(s FROM 1 FOR 4)::INTEGER > 0 AND substring(s FROM 9 FOR 2)::INTEGER <= (CASE WHEN substring(s FROM 6 FOR 2)::INTEGER = 2 THEN CASE WHEN mod(substring(s FROM 1 FOR 4)::INTEGER, 4) = 0 AND (mod(substring(s FROM 1 FOR 4)::INTEGER, 100) <> 0 OR mod(substring(s FROM 1 FOR 4)::INTEGER, 400) = 0) THEN 29 ELSE 28 END WHEN substring(s FROM 6 FOR 2)::INTEGER IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN regexp_replace(s, '(\.[0-9]{6})[0-9]+', '\1')::TIMESTAMP END WHEN s IN ('infinity', '-infinity') THEN s::TIMESTAMP END) - INTERVAL '1 microsecond'), CAST('-infinity' AS TIMESTAMP))
+
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMPTZ_NS, 'max')
+----
+COALESCE(((CASE WHEN s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-([0][1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-](0[0-9]|1[0-5])(:[0-5][0-9])?)$' THEN CASE WHEN substring(s FROM 1 FOR 4)::INTEGER > 0 AND substring(s FROM 9 FOR 2)::INTEGER <= (CASE WHEN substring(s FROM 6 FOR 2)::INTEGER = 2 THEN CASE WHEN mod(substring(s FROM 1 FOR 4)::INTEGER, 4) = 0 AND (mod(substring(s FROM 1 FOR 4)::INTEGER, 100) <> 0 OR mod(substring(s FROM 1 FOR 4)::INTEGER, 400) = 0) THEN 29 ELSE 28 END WHEN substring(s FROM 6 FOR 2)::INTEGER IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN regexp_replace(s, '(\.[0-9]{6})[0-9]+', '\1')::TIMESTAMPTZ END WHEN s IN ('infinity', '-infinity') THEN s::TIMESTAMPTZ END) + INTERVAL '1 microsecond'), CAST('infinity' AS TIMESTAMPTZ))
+
+# a TIMESTAMPTZ bound needs its offset, and the bound name is case-insensitive
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIMESTAMPTZ, 'MAX')
+----
+COALESCE((CASE WHEN s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-([0][1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,6})?(Z|[+-](0[0-9]|1[0-5])(:[0-5][0-9])?)$' THEN CASE WHEN substring(s FROM 1 FOR 4)::INTEGER > 0 AND substring(s FROM 9 FOR 2)::INTEGER <= (CASE WHEN substring(s FROM 6 FOR 2)::INTEGER = 2 THEN CASE WHEN mod(substring(s FROM 1 FOR 4)::INTEGER, 4) = 0 AND (mod(substring(s FROM 1 FOR 4)::INTEGER, 100) <> 0 OR mod(substring(s FROM 1 FOR 4)::INTEGER, 400) = 0) THEN 29 ELSE 28 END WHEN substring(s FROM 6 FOR 2)::INTEGER IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN s::TIMESTAMPTZ END WHEN s IN ('infinity', '-infinity') THEN s::TIMESTAMPTZ END), CAST('infinity' AS TIMESTAMPTZ))
+
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIME, 'max')
+----
+COALESCE((CASE WHEN s ~ '^(([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,6})?|24:00:00(\.0+)?)$' THEN DATE '1970-01-01' + s::TIME END), CAST('infinity' AS TIMESTAMP))
+
+query I
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::TIME_NS, 'ordering')
+----
+(CASE WHEN s ~ '^(([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?|24:00:00(\.0+)?)$' THEN DATE '1970-01-01' + regexp_replace(s, '(\.[0-9]{6})[0-9]+', '\1')::TIME END)
+
+# --- stats that are not compared ---
+
+query IIIIII
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::BLOB, 'min'), postgres_ducklake_stats_sql_v1('s', NULL::INTERVAL, 'min'),
+       postgres_ducklake_stats_sql_v1('s', NULL::INTEGER[], 'min'), postgres_ducklake_stats_sql_v1('s', NULL::TIMETZ, 'min'),
+       postgres_ducklake_stats_sql_v1(NULL, NULL::INTEGER, 'min'), postgres_ducklake_stats_sql_v1(NULL, NULL, 'min')
+----
+NULL	NULL	NULL	NULL	NULL	NULL
+
+query I
+SELECT postgres_ducklake_stats_sql_v1(c, NULL::INTEGER, b) FROM (VALUES ('a', 'min'), ('b', 'ordering')) t(c, b) ORDER BY c
+----
+a::INTEGER
+b::INTEGER
+
+# the bound is checked also where the stats are NULL
+statement error
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::INTEGER, 'lower')
+----
+bound must be 'ordering', 'min' or 'max', not 'lower'
+
+statement error
+SELECT postgres_ducklake_stats_sql_v1(NULL, NULL::INTEGER, 'lower')
+----
+bound must be 'ordering', 'min' or 'max', not 'lower'
+
+statement error
+SELECT postgres_ducklake_stats_sql_v1('s', NULL::INTEGER, NULL)
+----
+bound must be 'ordering', 'min' or 'max', not NULL

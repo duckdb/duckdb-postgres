@@ -1,0 +1,165 @@
+# name: test/sql/misc/postgres_ducklake_stats_pruning.test
+# description: Postgres keeps the files whose min/max stats text can hold a filter constant, as DuckLake prunes them
+# group: [misc]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS ducklake_stats_pruning CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA ducklake_stats_pruning')
+
+# the stats of a file are DuckDB text, like DuckLake's ducklake_file_column_stats
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE ducklake_stats_pruning.stats (kind TEXT, file_id INTEGER, min_value TEXT, max_value TEXT);
+INSERT INTO ducklake_stats_pruning.stats VALUES
+	('date', 1, '2024-01-01', '2024-12-31'),
+	('date', 2, '2025-01-01', '2025-12-31'),
+	('date', 3, '2024-02-30', '2024-03-01'),
+	('date', 4, '-infinity', 'infinity'),
+	('date', 5, '12345-01-01', '12345-12-31'),
+	('timestamp_ns', 1, '2024-01-01 00:00:00.000000001', '2024-01-01 00:00:00.000000999'),
+	('timestamp_ns', 2, '2024-01-01 00:00:00.000002', '2024-01-01 00:00:00.000003'),
+	('time', 1, '10:00:00', '12:00:00'),
+	('time', 2, '13:00:00', '24:00:00'),
+	('varchar', 1, 'B', 'a'),
+	('varchar', 2, 'a', 'z'),
+	('float', 1, '0.1', '0.1'),
+	('float', 2, '0.2', '0.3'),
+	('timestamptz', 1, '2024-01-01 00:00:00+00', '2024-01-01 12:00:00+00'),
+	('timestamptz', 2, '2024-01-02 00:00:00', '2024-01-02 12:00:00'),
+	('timestamptz', 3, '2024-01-03 00:00:00+00', '2024-01-03 12:00:00+00'),
+	('ubigint', 1, '18446744073709551615', '18446744073709551615'),
+	('ubigint', 2, '0', '1')
+$$, prepare = false)
+
+# an equality keeps a file when the constant lies between its bounds, an invalid or unparsed bound widens to infinity
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''date'' AND '
+	|| postgres_ducklake_value_sql_v1(DATE '2024-02-29', NULL::DATE) || ' BETWEEN '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::DATE, 'min') || ' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::DATE, 'max') || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+3
+4
+5
+
+# bounds truncated to microseconds widen, so a file whose max lies above the constant within a microsecond is kept
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''timestamp_ns'' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::TIMESTAMP_NS, 'max') || ' > '
+	|| postgres_ducklake_value_sql_v1(TIMESTAMP_NS '2024-01-01 00:00:00.0000005', NULL::TIMESTAMP_NS) || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+2
+
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''timestamp_ns'' AND '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::TIMESTAMP_NS, 'min') || ' < '
+	|| postgres_ducklake_value_sql_v1(TIMESTAMP_NS '2024-01-01 00:00:00.0000005', NULL::TIMESTAMP_NS) || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+
+# a time of 24:00:00 is the end of the day
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''time'' AND '
+	|| postgres_ducklake_value_sql_v1(TIME '23:59:59', NULL::TIME) || ' BETWEEN '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::TIME, 'min') || ' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::TIME, 'max') || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+2
+
+# text compares byte for byte, where 'B' < 'Z' < 'a'
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''varchar'' AND '
+	|| postgres_ducklake_value_sql_v1('Z', NULL::VARCHAR) || ' BETWEEN '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::VARCHAR, 'min') || ' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::VARCHAR, 'max') || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+
+# a REAL constant equals the REAL bounds it was written as
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''float'' AND '
+	|| postgres_ducklake_value_sql_v1(0.1::FLOAT, NULL::FLOAT) || ' BETWEEN '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::FLOAT, 'min') || ' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::FLOAT, 'max') || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+
+# a TIMESTAMPTZ bound without an offset is unknown
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''timestamptz'' AND '
+	|| postgres_ducklake_value_sql_v1(TIMESTAMPTZ '2024-01-01 06:00:00+00', NULL::TIMESTAMPTZ) || ' BETWEEN '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::TIMESTAMPTZ, 'min') || ' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::TIMESTAMPTZ, 'max') || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+2
+
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''ubigint'' AND '
+	|| postgres_ducklake_value_sql_v1(18446744073709551615::UBIGINT, NULL::UBIGINT) || ' BETWEEN '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::UBIGINT, 'min') || ' AND '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::UBIGINT, 'max') || ' ORDER BY file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+1
+
+# an ordering sorts by the cast bounds, with the bounds Postgres cannot cast last
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''date'' ORDER BY '
+	|| postgres_ducklake_stats_sql_v1('min_value', NULL::DATE, 'ordering') || ' NULLS LAST, file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+4
+1
+2
+3
+5
+
+statement ok
+SET VARIABLE q = 'SELECT file_id FROM ducklake_stats_pruning.stats WHERE kind = ''timestamp_ns'' ORDER BY '
+	|| postgres_ducklake_stats_sql_v1('max_value', NULL::TIMESTAMP_NS, 'ordering') || ' DESC, file_id'
+
+query I
+SELECT * FROM postgres_query('s', getvariable('q'))
+----
+2
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA ducklake_stats_pruning CASCADE')
