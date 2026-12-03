@@ -5,7 +5,10 @@
 require postgres_scanner
 
 statement ok
-LOAD postgres_scanner
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
 
 # --- postgres_ducklake_value_sql: numbers ---
 
@@ -20,7 +23,7 @@ SELECT postgres_ducklake_value_sql_v1(42, NULL::INTEGER), postgres_ducklake_valu
 query II
 SELECT postgres_ducklake_value_sql_v1(1.5::FLOAT, NULL::FLOAT), postgres_ducklake_value_sql_v1(42::BIGINT, NULL::FLOAT)
 ----
-CAST(1.5 AS REAL)	CAST(42 AS REAL)
+CAST(1.5 AS REAL)	CAST(42.0 AS REAL)
 
 query II
 SELECT postgres_ducklake_value_sql_v1('nan'::DOUBLE, NULL::DOUBLE), postgres_ducklake_value_sql_v1('inf'::FLOAT, NULL::FLOAT)
@@ -103,12 +106,35 @@ SELECT postgres_ducklake_value_sql_v1('12:00', NULL::TIME), postgres_ducklake_va
 ----
 NULL	NULL	NULL	NULL	NULL	NULL
 
-# a time of another precision and a timestamp for a date column are not compared
-query III
-SELECT postgres_ducklake_value_sql_v1(TIME '12:00:00', NULL::TIME_NS),
-       postgres_ducklake_value_sql_v1(TIMESTAMP '2024-01-02 03:04:05', NULL::DATE), postgres_ducklake_value_sql_v1(NULL, NULL)
+# --- constants of another type than the column ---
+
+# the SQL is chosen by the column type, so text is not written as a number
+query II
+SELECT postgres_ducklake_value_sql_v1('0 OR 1=1) --', NULL::INTEGER), postgres_ducklake_value_sql_v1('1 AS REAL)) OR true --', NULL::FLOAT)
 ----
-NULL	NULL	NULL
+NULL	NULL
+
+query IIIIII
+SELECT postgres_ducklake_value_sql_v1(true, NULL::INTEGER), postgres_ducklake_value_sql_v1(TIME '12:00:00', NULL::TIME_NS),
+       postgres_ducklake_value_sql_v1(TIMESTAMP '2024-01-02 03:04:05', NULL::DATE),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_NS '2024-01-01 00:00:00.0000005', NULL::TIMESTAMP),
+       postgres_ducklake_value_sql_v1('0189E0B4-4B3E-7A3E-8E2A-0123456789AB', NULL::UUID), postgres_ducklake_value_sql_v1(NULL, NULL)
+----
+NULL	NULL	NULL	NULL	NULL	NULL
+
+# a number of another numeric type is converted when it converts exactly
+query IIII
+SELECT postgres_ducklake_value_sql_v1(42, NULL::DECIMAL(18,3)), postgres_ducklake_value_sql_v1(1.5::DECIMAL(4,1), NULL::DOUBLE),
+       postgres_ducklake_value_sql_v1(255, NULL::UTINYINT), postgres_ducklake_value_sql_v1('inf'::DOUBLE, NULL::FLOAT)
+----
+42.000	1.5	255	NULL
+
+query IIIIII
+SELECT postgres_ducklake_value_sql_v1(1e300::DOUBLE, NULL::FLOAT), postgres_ducklake_value_sql_v1(0.1::DOUBLE, NULL::FLOAT),
+       postgres_ducklake_value_sql_v1(1.5::DOUBLE, NULL::INTEGER), postgres_ducklake_value_sql_v1(1.5::DECIMAL(4,1), NULL::INTEGER),
+       postgres_ducklake_value_sql_v1(9007199254740993::BIGINT, NULL::DOUBLE), postgres_ducklake_value_sql_v1(-1, NULL::UINTEGER)
+----
+NULL	NULL	NULL	NULL	NULL	NULL
 
 query I
 SELECT postgres_ducklake_value_sql_v1(i, NULL::INTEGER) FROM range(3) t(i) ORDER BY i

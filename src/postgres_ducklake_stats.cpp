@@ -150,9 +150,6 @@ string ValueSql(const Value &value, const LogicalType &type) {
 		return string();
 	}
 	if (IsTimeOfDayType(type)) {
-		if (value.type().id() != type.id()) {
-			return string();
-		}
 		// Anchor time to the epoch date so timestamp bounds can widen without wrapping.
 		auto micros = value.GetValueUnsafe<int64_t>();
 		if (type.id() == LogicalTypeId::TIME_NS) {
@@ -160,7 +157,7 @@ string ValueSql(const Value &value, const LogicalType &type) {
 		}
 		return ValueSql(Value::TIMESTAMP(timestamp_t(micros)), LogicalType::TIMESTAMP);
 	}
-	if (IsNanosecondTemporalType(type) && value.type().id() == type.id()) {
+	if (IsNanosecondTemporalType(type)) {
 		// postgres keeps microseconds, so floor the constant and widen the stats bounds to match
 		auto nanos = value.GetValueUnsafe<int64_t>();
 		if (timestamp_t(nanos).IsFinite()) {
@@ -193,9 +190,34 @@ string ValueSql(const Value &value, const LogicalType &type) {
 	return string();
 }
 
+//! The constant as a value of the column type, a number of another numeric type only when it converts exactly
+optional<Value> ConstantOfColumnType(const Value &value, const LogicalType &type) {
+	if (value.type() == type) {
+		return value;
+	}
+	if (value.IsNull() || !value.type().IsNumeric() || !type.IsNumeric()) {
+		return nullopt;
+	}
+	auto converted = value.DefaultTryCastAs(type, nullptr, true);
+	if (!converted) {
+		return nullopt;
+	}
+	// a cast to an integer rounds and a cast to a float loses digits, so the value has to come back unchanged
+	auto round_trip = converted->DefaultTryCastAs(value.type(), nullptr, true);
+	if (!round_trip || !Value::NotDistinctFrom(*round_trip, value)) {
+		return nullopt;
+	}
+	return converted;
+}
+
 string TryValueSql(const Value &value, const LogicalType &type) {
+	auto constant = ConstantOfColumnType(value, type);
+	if (!constant) {
+		// the SQL is chosen by the column type, so a constant of another type could be read as other SQL
+		return string();
+	}
 	try {
-		return ValueSql(value, type);
+		return ValueSql(*constant, type);
 	} catch (ConversionException &) {
 		// a timestamp outside the range its type can print
 		return string();
