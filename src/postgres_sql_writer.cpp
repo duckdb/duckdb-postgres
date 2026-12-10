@@ -553,8 +553,12 @@ void PostgresSQLWriter::AddCatalogName(const string &name) {
 }
 
 void PostgresSQLWriter::AddQueryName(const Identifier &name) {
+	// an absent name (e.g. the alias of an unaliased expression or table) is unset, it has no name to read
+	if (name.empty()) {
+		return;
+	}
 	auto &str = name.GetIdentifierName();
-	if (str.empty() || ambiguous_identifiers.count(str) > 0) {
+	if (ambiguous_identifiers.count(str) > 0) {
 		return;
 	}
 	// names defined in the query (aliases, CTE names, ...) never override catalog names - the first
