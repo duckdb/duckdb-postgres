@@ -632,8 +632,13 @@ bool PostgresCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 	// find the first select-list item that defines each alias
 	case_insensitive_map_t<idx_t> alias_definitions;
 	for (idx_t i = 0; i < select.select_list.size(); i++) {
-		auto &alias = select.select_list[i]->GetAlias().GetIdentifierName();
-		if (!alias.empty() && alias_definitions.find(alias) == alias_definitions.end()) {
+		// an unaliased item has an unset alias, which has no name to read
+		auto &alias_identifier = select.select_list[i]->GetAlias();
+		if (alias_identifier.empty()) {
+			continue;
+		}
+		auto &alias = alias_identifier.GetIdentifierName();
+		if (alias_definitions.find(alias) == alias_definitions.end()) {
 			alias_definitions[alias] = i;
 		}
 	}
