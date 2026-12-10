@@ -1,0 +1,535 @@
+# name: test/sql/scanner/query_interrupt.test_slow
+# description: Queries that wait for the Postgres server can be interrupted on all stages, the connections remain usable
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# The queries are interrupted with max_execution_time. The remote statements below take a minute or more when they
+# are not cancelled: the checks of the elapsed time fail when an interrupt is not noticed while the query waits for
+# the server, and when a cancelled statement is still read to the end.
+# This test also runs through a pooler in the transaction mode (PgBouncer), so it does not check the session state
+# of the server connections, see query_interrupt_direct.test for that.
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS interrupt_slow_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS interrupt_tbl')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS interrupt_copy_tbl')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE interrupt_tbl (id INTEGER PRIMARY KEY, v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO interrupt_tbl SELECT i, i FROM generate_series(1, 1000) i')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE interrupt_copy_tbl (i INTEGER, w INTEGER)')
+
+# 100 seconds to read
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW interrupt_slow_view AS SELECT i, (pg_sleep(0.01) IS NULL)::INTEGER AS w FROM generate_series(1, 10000) i')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+# the server does not return the first row
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep(60)', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+# the server stops returning rows in the middle of the result
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i + (pg_sleep(CASE WHEN i > 10000 THEN 0.01 ELSE 0 END) IS NULL)::INTEGER AS i
+    FROM generate_series(1, 20000) i', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+# the server returns rows without delays: the query is interrupted between the chunks, the rest of the result is not read
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 1000000000) i', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+# materialized scans (more than one scan of the database in the query)
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT pg_sleep(60)', query_mode='{mode}') a,
+    postgres_query('s', 'SELECT 1 AS one', query_mode='{mode}') b
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 1000000000) i', query_mode='{mode}') a,
+    postgres_query('s', 'SELECT 1 AS one', query_mode='{mode}') b
+----
+Query exceeded maximum execution time
+
+# statements that do not return rows and statements that are not prepared
+
+statement error
+CALL postgres_execute('s', 'DO $$ BEGIN PERFORM pg_sleep(60); END $$', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+CALL postgres_execute('s', 'SELECT pg_sleep(60)', prepare=FALSE, query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+CALL postgres_execute('s', 'SELECT pg_sleep(60)', use_transaction=FALSE, query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+FROM postgres_query('s', 'SELECT 1 AS one', preliminary_queries=['SELECT pg_sleep(60)'], query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+# the connections of the pool are usable
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+10000	50005000
+
+# pinned connection
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep(60)', query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i + (pg_sleep(CASE WHEN i > 10000 THEN 0.01 ELSE 0 END) IS NULL)::INTEGER AS i
+    FROM generate_series(1, 20000) i', query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 1000000000) i', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+CALL postgres_execute('s', 'SELECT pg_sleep(60)', prepare=FALSE, connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+# the pinned connection was not closed
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+10000	50005000
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# scans of the attached database
+
+statement ok
+SET pg_query_mode='{mode}'
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+statement error
+SELECT count(*) FROM s.interrupt_slow_view
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM s.interrupt_slow_view a JOIN s.interrupt_slow_view b USING (i)
+----
+Query exceeded maximum execution time
+
+statement error
+INSERT INTO s.interrupt_copy_tbl SELECT * FROM s.interrupt_slow_view
+----
+Query exceeded maximum execution time
+
+statement error
+CREATE TABLE s.interrupt_ctas_tbl AS SELECT * FROM s.interrupt_slow_view
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+query I
+SELECT count(*) FROM s.interrupt_copy_tbl
+----
+0
+
+query II
+SELECT count(*), sum(v) FROM s.interrupt_tbl
+----
+1000	500500
+
+# a query that is interrupted in an explicit transaction: the transaction cannot be used after that
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=1000
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.interrupt_copy_tbl VALUES (1, 1)
+
+statement error
+SELECT count(*) FROM s.interrupt_slow_view
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM s.interrupt_copy_tbl
+----
+transaction is aborted
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+query I
+SELECT count(*) FROM s.interrupt_copy_tbl
+----
+0
+
+statement ok
+RESET pg_query_mode
+
+# a scan that is stopped before the end of its result (the filter prevents the pushdown of the limit): the rest of
+# the result is discarded, the scan is cancelled when the query runs out of time while that is done
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+statement error
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 1000000000) i', query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 100000) i', query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+endloop
+
+# query parameters: the statement prepared in bind is executed
+
+foreach mode PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep($1::INTEGER)', params=row(60), query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(1000000000),
+    query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep($1::INTEGER)', params=row(60), query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(1000000000),
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(10000),
+    query_mode='{mode}')
+----
+10000	50005000
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(10000),
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+10000	50005000
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+endloop
+
+# queries that wait for a lock on a table: the lock is held by a transaction of a pinned connection
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL postgres_execute('s', 'BEGIN', connection=getvariable('conn'))
+
+statement ok
+CALL postgres_execute('s', 'LOCK TABLE interrupt_tbl IN ACCESS EXCLUSIVE MODE', connection=getvariable('conn'))
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+# the statement is parsed in bind to describe its result, the parsing waits for the lock
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT * FROM interrupt_tbl', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+CALL postgres_execute('s', 'UPDATE interrupt_tbl SET v = 0', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+endloop
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT * FROM interrupt_tbl WHERE id < $1::INTEGER', params=row(10))
+----
+Query exceeded maximum execution time
+
+# scans and changes of the attached table
+
+statement error
+SELECT count(*) FROM s.interrupt_tbl
+----
+Query exceeded maximum execution time
+
+statement error
+INSERT INTO s.interrupt_tbl VALUES (5000, 5000)
+----
+Query exceeded maximum execution time
+
+statement error
+UPDATE s.interrupt_tbl SET v = 0 WHERE id = 1
+----
+Query exceeded maximum execution time
+
+statement error
+DELETE FROM s.interrupt_tbl WHERE id = 1
+----
+Query exceeded maximum execution time
+
+statement error
+CALL postgres_execute('s', 'TRUNCATE interrupt_tbl')
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+# the connection that holds the lock can read the table
+
+query II
+FROM postgres_query('s', 'SELECT count(*), sum(v) FROM interrupt_tbl', connection=getvariable('conn'))
+----
+1000	500500
+
+statement ok
+CALL postgres_execute('s', 'ROLLBACK', connection=getvariable('conn'))
+
+query II
+SELECT count(*), sum(v) FROM s.interrupt_tbl
+----
+1000	500500
+
+# changes that wait for a row: the row is changed by a transaction of the pinned connection
+
+statement ok
+CALL postgres_execute('s', 'BEGIN', connection=getvariable('conn'))
+
+statement ok
+CALL postgres_execute('s', 'UPDATE interrupt_tbl SET v = v + 1 WHERE id = 1', connection=getvariable('conn'))
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO interrupt_tbl VALUES (5000, 5000)', connection=getvariable('conn'))
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+statement error
+UPDATE s.interrupt_tbl SET v = 0 WHERE id = 1
+----
+Query exceeded maximum execution time
+
+statement error
+DELETE FROM s.interrupt_tbl WHERE id = 1
+----
+Query exceeded maximum execution time
+
+# the inserted row waits for the row with the same key that is not committed: at the end of the data ...
+
+statement error
+INSERT INTO s.interrupt_tbl VALUES (5000, 1)
+----
+Query exceeded maximum execution time
+
+# ... and in the middle of the data, the server stops reading it
+
+statement error
+INSERT INTO s.interrupt_tbl SELECT 5000 + i, i FROM range(2000000) t(i)
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'ROLLBACK', connection=getvariable('conn'))
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+query II
+SELECT count(*), sum(v) FROM s.interrupt_tbl
+----
+1000	500500
+
+# the same changes are not interrupted when they do not wait
+
+statement ok
+SET max_execution_time=20000
+
+statement ok
+INSERT INTO s.interrupt_tbl SELECT 5000 + i, i FROM range(200000) t(i)
+
+statement ok
+UPDATE s.interrupt_tbl SET v = 0 WHERE id = 1
+
+statement ok
+DELETE FROM s.interrupt_tbl WHERE id > 1000
+
+statement ok
+RESET max_execution_time
+
+query II
+SELECT count(*), sum(v) FROM s.interrupt_tbl
+----
+1000	500499
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW interrupt_slow_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE interrupt_tbl')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE interrupt_copy_tbl')

@@ -118,11 +118,11 @@ public:
 	//! For each input column, whether it is filled in by Postgres in the active COPY
 	vector<bool> copy_uses_default;
 
-	void FinishCopyTo(PostgresConnection &connection) {
+	void FinishCopyTo(ClientContext &context, PostgresConnection &connection) {
 		if (!copy_is_active) {
 			return;
 		}
-		connection.FinishCopyTo(copy_state);
+		connection.FinishCopyTo(context, copy_state);
 		copy_is_active = false;
 	}
 };
@@ -231,7 +231,7 @@ SinkResultType PostgresInsert::SinkCopy(ClientContext &context, DataChunk &chunk
 			}
 		}
 		if (gstate.copy_is_active && gstate.copy_uses_default != uses_default) {
-			gstate.FinishCopyTo(connection);
+			gstate.FinishCopyTo(context, connection);
 		}
 
 		vector<column_t> column_ids;
@@ -269,7 +269,7 @@ SinkResultType PostgresInsert::SinkCopy(ClientContext &context, DataChunk &chunk
 	gstate.insert_count += chunk.size();
 	if (!keep_copy_alive) {
 		// if we are can't keep the copy alive we need to restart the copy during every sink
-		gstate.FinishCopyTo(connection);
+		gstate.FinishCopyTo(context, connection);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
@@ -435,6 +435,8 @@ void PostgresInsert::WriteBufferedRows(ClientContext &context, GlobalSinkState &
 		return;
 	}
 	for (auto &chunk : gstate.buffered_rows->Chunks()) {
+		// the rows are written in Finalize, the executor does not check for interrupts between these chunks
+		context.InterruptCheck();
 		WriteChunk(context, chunk, gstate);
 	}
 	gstate.buffered_rows.reset();
@@ -449,7 +451,7 @@ SinkFinalizeType PostgresInsert::FinalizeCopy(Pipeline &pipeline, Event &event, 
 	auto &gstate = input.global_state.Cast<PostgresInsertCopyGlobalState>();
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
 	auto &connection = transaction.GetConnection();
-	gstate.FinishCopyTo(connection);
+	gstate.FinishCopyTo(context, connection);
 	// update the approx_num_pages - approximately 8 bytes per column per row
 	idx_t bytes_per_page = 8192;
 	idx_t bytes_per_row = gstate.table.GetColumns().LogicalColumnCount() * 8;

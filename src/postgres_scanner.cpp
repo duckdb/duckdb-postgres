@@ -463,6 +463,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		ColumnDataAppendState append_state;
 		materialized->InitializeAppend(append_state);
 		while (true) {
+			// the result is read in the initialization of the scan, the executor does not check for interrupts here
+			context.InterruptCheck();
 			scan_chunk.Reset();
 			lstate.ScanChunk(context, bind_data, *result, scan_chunk);
 			if (scan_chunk.size() == 0) {
@@ -609,7 +611,8 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		if (use_text_protocol) {
 			reader = make_uniq<PostgresTextReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		} else {
-			reader = make_uniq<PostgresBinaryReader>(GetConnection(), column_ids, bind_data, prepared_statement);
+			reader =
+			    make_uniq<PostgresBinaryReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		}
 	}
 	while (true) {

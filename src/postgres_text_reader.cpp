@@ -12,7 +12,7 @@ namespace duckdb {
 PostgresTextReader::PostgresTextReader(ClientContext &context, PostgresConnection &con_p,
                                        const vector<column_t> &column_ids, const PostgresBindData &bind_data,
                                        optional_ptr<PostgresPreparedStatement> prepared_statement)
-    : PostgresResultReader(con_p, column_ids, bind_data, prepared_statement), context(context) {
+    : PostgresResultReader(context, con_p, column_ids, bind_data, prepared_statement) {
 }
 
 PostgresTextReader::~PostgresTextReader() = default;

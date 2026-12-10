@@ -31,7 +31,17 @@ void PostgresTransaction::Start() {
 void PostgresTransaction::Commit() {
 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
-		GetConnectionRaw().Execute(GetContext(), "COMMIT");
+		// the commit is not cancelled when the query is interrupted: its outcome would be unknown
+		auto &con = GetConnectionRaw();
+		auto result = con.QueryNoInterrupt(GetContext(), "COMMIT");
+		// Postgres ends a failed transaction with a rollback and reports that in the command tag only. A scan that
+		// was stopped before the end of its result is cancelled without an error when the query is interrupted
+		// (or runs out of time) while the rest of the result is discarded, that fails the transaction of the scan
+		bool stream_cancelled = con.ResetStreamCancelled();
+		if (stream_cancelled && StringUtil::CIEquals(PQcmdStatus(result->res), "ROLLBACK")) {
+			throw TransactionException("the transaction was rolled back by the Postgres server: one of its "
+			                           "queries was cancelled when the query was interrupted");
+		}
 	}
 	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
 	{
@@ -43,9 +53,18 @@ void PostgresTransaction::Commit() {
 	}
 }
 void PostgresTransaction::Rollback() {
+	auto &con = GetConnectionRaw();
+	// nothing that still runs on the connection is needed (the query has failed or was interrupted in the middle of
+	// a result or of a COPY), do not wait for it to complete
+	con.CancelActiveCommand();
+	con.ResetStreamCancelled();
 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
-		GetConnectionRaw().Execute(GetContext(), "ROLLBACK");
+		// the connection is closed when the command cannot be cancelled, the server rolls back the transaction then.
+		// The rollback of an interrupted query runs while the client context still reports the interrupt
+		if (con.IsOpen()) {
+			con.QueryNoInterrupt(GetContext(), "ROLLBACK");
+		}
 	}
 	lock_guard<mutex> l(pending_signatures_lock);
 	pending_signatures.clear();

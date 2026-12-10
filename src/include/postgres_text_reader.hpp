@@ -33,7 +33,6 @@ private:
 	void ConvertBlob(Vector &source, Vector &target, idx_t count);
 
 private:
-	ClientContext &context;
 	DataChunk scan_chunk;
 };
 

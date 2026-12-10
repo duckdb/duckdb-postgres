@@ -18,7 +18,7 @@ namespace duckdb {
 enum class PostgresBinaryReaderMode { UNINITIALIZED, COPY, PLAIN_QUERY };
 
 struct PostgresBinaryReader : public PostgresResultReader {
-	explicit PostgresBinaryReader(PostgresConnection &con, const vector<column_t> &column_ids,
+	explicit PostgresBinaryReader(ClientContext &context, PostgresConnection &con, const vector<column_t> &column_ids,
 	                              const PostgresBindData &bind_data,
 	                              optional_ptr<PostgresPreparedStatement> prepared_statement = nullptr);
 	~PostgresBinaryReader() override;
@@ -39,6 +39,8 @@ private:
 	PostgresBinaryParser parser;
 	// copy mode
 	data_ptr_t buffer = nullptr;
+	//! Identifier of the stream of the COPY data that is being read from the connection, 0 if there is none
+	idx_t copy_stream = 0;
 };
 
 } // namespace duckdb
