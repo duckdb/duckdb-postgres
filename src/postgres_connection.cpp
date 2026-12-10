@@ -27,6 +27,8 @@ PostgresConnection::PostgresConnection(PostgresConnection &&other) noexcept {
 	lock_guard<mutex> guard(other.connection_lock);
 	std::swap(connection, other.connection);
 	std::swap(dsn, other.dsn);
+	std::swap(active_stream, other.active_stream);
+	std::swap(last_stream, other.last_stream);
 }
 
 PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) noexcept {
@@ -38,6 +40,8 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
 	lock_guard<mutex> other_guard(other.connection_lock, std::adopt_lock);
 	std::swap(connection, other.connection);
 	std::swap(dsn, other.dsn);
+	std::swap(active_stream, other.active_stream);
+	std::swap(last_stream, other.last_stream);
 	return *this;
 }
 
@@ -61,11 +65,219 @@ static bool ResultHasError(PGresult *result) {
 	}
 }
 
+static int64_t CurrentTimeMillis() {
+	return std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
+	    .time_since_epoch()
+	    .count();
+}
+
+//! Reads and discards the results that were not read from the connection, like PQexec does before it sends a command
+static void DiscardPendingResults(PGconn *conn) {
+	while (true) {
+		PGresult *res = PQgetResult(conn);
+		if (!res) {
+			return;
+		}
+		auto status = PQresultStatus(res);
+		PQclear(res);
+		switch (status) {
+		case PGRES_COPY_OUT: {
+			char *buffer = nullptr;
+			int len;
+			while ((len = PQgetCopyData(conn, &buffer, 0)) > 0) {
+				PQfreemem(buffer);
+			}
+			if (len != -1) {
+				return;
+			}
+			break;
+		}
+		case PGRES_COPY_IN:
+			if (PQputCopyEnd(conn, "COPY terminated by a new command") < 0) {
+				return;
+			}
+			break;
+		case PGRES_COPY_BOTH:
+			return;
+		default:
+			break;
+		}
+		if (PQstatus(conn) == CONNECTION_BAD) {
+			return;
+		}
+	}
+}
+
+void PostgresConnection::DiscardActiveStreamInternal() {
+	if (active_stream == 0) {
+		return;
+	}
+	active_stream = 0;
+	if (connection) {
+		DiscardPendingResults(connection);
+	}
+}
+
+void PostgresConnection::DiscardActiveStream() {
+	lock_guard<mutex> guard(connection_lock);
+	DiscardActiveStreamInternal();
+}
+
+unique_ptr<PostgresResultStream> PostgresConnection::BeginStream(int sent, string error_prefix) {
+	PGconn *conn = GetConn();
+	if (!sent) {
+		throw Exception(PostgresUtils::GetErrorInfo(nullptr), ExceptionType::INVALID,
+		                error_prefix + PostgresUtils::GetErrorMessage(nullptr, conn));
+	}
+	// without this mode libpq reads the whole result into its own memory before it returns the first row
+	if (!PQsetChunkedRowsMode(conn, NumericCast<int>(STANDARD_VECTOR_SIZE))) {
+		string error = PQerrorMessage(conn);
+		DiscardPendingResults(conn);
+		throw InternalException("Failed to read the Postgres query result in chunks: %s", error);
+	}
+	active_stream = ++last_stream;
+	return make_uniq<PostgresResultStream>(*this, active_stream, std::move(error_prefix));
+}
+
+void PostgresConnection::ReadFirstChunk(optional_ptr<ClientContext> context, const string &query, int64_t start_time,
+                                        PostgresResultStream &stream) {
+	try {
+		stream.first_chunk = stream.Fetch();
+	} catch (...) {
+		if (context) {
+			DUCKDB_LOG(*context, PostgresQueryLogType, query, CurrentTimeMillis() - start_time);
+		}
+		throw;
+	}
+	if (context) {
+		DUCKDB_LOG(*context, PostgresQueryLogType, query, CurrentTimeMillis() - start_time);
+	}
+}
+
+unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<ClientContext> context,
+                                                                 const string &query, const PostgresParameters &params,
+                                                                 int format) {
+	if (PostgresConnection::DebugPrintQueries()) {
+		Printer::Print(query + "\n");
+	}
+	int64_t start_time = CurrentTimeMillis();
+
+	unique_ptr<PostgresResultStream> stream;
+	{
+		lock_guard<mutex> guard(connection_lock);
+		PGconn *conn = GetConn();
+		// unlike PQexec, the functions that only send a command fail if the previous result was not read to the end
+		active_stream = 0;
+		DiscardPendingResults(conn);
+		int sent;
+		if (params.Empty() && format == 0) {
+			sent = PQsendQuery(conn, query.c_str());
+		} else {
+			sent = PQsendQueryParams(conn, query.c_str(), params.Count(), params.Types(), params.Values(),
+			                         params.Lengths(), params.Formats(), format);
+		}
+		stream = BeginStream(sent, "Failed to execute query: ");
+	}
+	ReadFirstChunk(context, query, start_time, *stream);
+	return stream;
+}
+
+unique_ptr<PostgresResultStream> PostgresConnection::QueryStmtStream(optional_ptr<ClientContext> context,
+                                                                     const PostgresPreparedStatement &stmt,
+                                                                     const PostgresParameters &params, int format) {
+	auto &query = stmt.GetQuery();
+	if (PostgresConnection::DebugPrintQueries()) {
+		Printer::Print(query + "\n");
+	}
+	int64_t start_time = CurrentTimeMillis();
+
+	unique_ptr<PostgresResultStream> stream;
+	{
+		lock_guard<mutex> guard(connection_lock);
+		PGconn *conn = GetConn();
+		active_stream = 0;
+		DiscardPendingResults(conn);
+		int sent = PQsendQueryPrepared(conn, stmt.GetName().c_str(), params.Count(), params.Values(), params.Lengths(),
+		                               params.Formats(), format);
+		stream = BeginStream(sent, StringUtil::Format("Failed to execute prepared statement \"%s\": ", stmt.GetName()));
+	}
+	ReadFirstChunk(context, query, start_time, *stream);
+	return stream;
+}
+
+PostgresResultStream::PostgresResultStream(PostgresConnection &con_p, idx_t id_p, string error_prefix_p)
+    : con(con_p), id(id_p), error_prefix(std::move(error_prefix_p)) {
+}
+
+PostgresResultStream::~PostgresResultStream() {
+	if (finished) {
+		return;
+	}
+	try {
+		lock_guard<mutex> guard(con.connection_lock);
+		if (con.active_stream == id) {
+			con.DiscardActiveStreamInternal();
+		}
+	} catch (...) {
+		// suppress
+	}
+}
+
+unique_ptr<PostgresResult> PostgresResultStream::Next() {
+	if (first_chunk) {
+		return std::move(first_chunk);
+	}
+	if (finished) {
+		return nullptr;
+	}
+	return Fetch();
+}
+
+unique_ptr<PostgresResult> PostgresResultStream::Fetch() {
+	lock_guard<mutex> guard(con.connection_lock);
+	if (con.active_stream != id) {
+		// the remaining rows were discarded, the result must not be reported as complete
+		finished = true;
+		throw IOException("Postgres query result was not read to the end: another command was run on the same "
+		                  "connection while the result was being read");
+	}
+	PGconn *conn = con.GetConn();
+	while (true) {
+		PGresult *res = PQgetResult(conn);
+		if (!res) {
+			finished = true;
+			con.active_stream = 0;
+			return nullptr;
+		}
+		auto result = make_uniq<PostgresResult>(res);
+		switch (PQresultStatus(res)) {
+		case PGRES_TUPLES_CHUNK:
+		case PGRES_TUPLES_OK:
+			// the rows are followed by an empty PGRES_TUPLES_OK result, that is followed by NULL
+			if (result->Count() > 0) {
+				return result;
+			}
+			break;
+		case PGRES_COMMAND_OK:
+			break;
+		default: {
+			string message = error_prefix + PostgresUtils::GetErrorMessage(res, conn);
+			auto error_info = PostgresUtils::GetErrorInfo(res);
+			result.reset();
+			finished = true;
+			con.DiscardActiveStreamInternal();
+			throw Exception(error_info, ExceptionType::INVALID, message);
+		}
+		}
+	}
+}
+
 PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, const string &query,
                                         const PostgresParameters &params, int format) {
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
+	DiscardActiveStreamInternal();
 	int64_t start_time = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
 	                         .time_since_epoch()
 	                         .count();
@@ -136,6 +348,7 @@ unique_ptr<PostgresResult> PostgresConnection::QueryStmt(optional_ptr<ClientCont
 	                         .count();
 
 	lock_guard<mutex> guard(connection_lock);
+	DiscardActiveStreamInternal();
 	PGconn *conn = GetConn();
 	PGresult *result = PQexecPrepared(conn, stmt.GetName().c_str(), params.Count(), params.Values(), params.Lengths(),
 	                                  params.Formats(), format);
@@ -171,6 +384,7 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
 	                         .time_since_epoch()
 	                         .count();
 	lock_guard<mutex> guard(connection_lock);
+	DiscardActiveStreamInternal();
 	auto res = PQsendQuery(GetConn(), queries.c_str());
 	if (res == 0) {
 		throw std::runtime_error("Failed to execute query: " + string(PQerrorMessage(GetConn())));
@@ -235,6 +449,7 @@ void PostgresConnection::Close() {
 	}
 	PQfinish(connection);
 	connection = nullptr;
+	active_stream = 0;
 }
 
 bool PostgresConnection::PingServer(const std::string &health_check_query) {
@@ -246,6 +461,7 @@ bool PostgresConnection::PingServerInternal(const std::string &health_check_quer
 	if (!IsOpen()) {
 		return false;
 	}
+	DiscardActiveStreamInternal();
 	PGconn *conn = GetConn();
 	if (PQstatus(conn) != CONNECTION_OK) {
 		return false;
@@ -284,6 +500,7 @@ void PostgresConnection::Reset(const std::string &health_check_query) {
 	if (!IsOpen()) {
 		throw InternalException("Cannot reset a connection that is not open");
 	}
+	DiscardActiveStreamInternal();
 	PGconn *conn = GetConn();
 	auto tx_status = PQtransactionStatus(conn);
 	if (tx_status == PQTRANS_INTRANS || tx_status == PQTRANS_INERROR) {

@@ -26,8 +26,7 @@ PostgresBinaryReader::~PostgresBinaryReader() {
 
 void PostgresBinaryReader::BeginCopy(ClientContext &context, const string &sql) {
 	if (mode == PostgresBinaryReaderMode::PLAIN_QUERY) {
-		this->result = Query(context, sql, 1);
-		this->row_offset = 0;
+		BeginStream(context, sql, 1);
 	} else {
 		// COPY does not use the statement, it must be closed before the connection enters the COPY state
 		DestroyPreparedStatement();
@@ -113,44 +112,45 @@ void PostgresBinaryReader::FreeBuffer() {
 }
 
 PostgresReadResult PostgresBinaryReader::ReadPlain(DataChunk &output) {
-	if (!result) {
-		return PostgresReadResult::FINISHED;
-	}
-
+	// the values are copied from the result, so the chunk can be filled with the rows of several result chunks
 	idx_t output_offset = output.size();
-	for (; output_offset < STANDARD_VECTOR_SIZE && row_offset < result->Count(); row_offset++, output_offset++) {
-		for (idx_t output_idx = 0; output_idx < output.ColumnCount(); output_idx++) {
-			auto col_idx = column_ids[output_idx];
-			auto &out_vec = output.data[output_idx];
-
-			if (result->IsNull(row_offset, output_idx)) {
-				FlatVector::SetNull(out_vec, output_offset, true);
-				continue;
+	bool finished = false;
+	while (output_offset < STANDARD_VECTOR_SIZE) {
+		if (!result || row_offset >= result->Count()) {
+			if (!NextResultChunk()) {
+				finished = true;
+				break;
 			}
+			continue;
+		}
+		for (; output_offset < STANDARD_VECTOR_SIZE && row_offset < result->Count(); row_offset++, output_offset++) {
+			for (idx_t output_idx = 0; output_idx < output.ColumnCount(); output_idx++) {
+				auto col_idx = column_ids[output_idx];
+				auto &out_vec = output.data[output_idx];
 
-			// Obtain the raw binary data from the result cell
-			auto val = result->GetStringRef(row_offset, output_idx);
-			parser.SetBuffer(data_ptr_cast(val.GetDataWriteable()), val.GetSize());
+				if (result->IsNull(row_offset, output_idx)) {
+					FlatVector::SetNull(out_vec, output_offset, true);
+					continue;
+				}
 
-			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
-				PostgresType ctid_type;
-				ctid_type.info = PostgresTypeAnnotation::CTID;
-				parser.ParseValue(LogicalType::BIGINT, ctid_type, NumericCast<int32_t>(val.GetSize()), out_vec,
-				                  output_offset);
-			} else {
-				parser.ParseValue(bind_data.types[col_idx], bind_data.postgres_types[col_idx],
-				                  NumericCast<int32_t>(val.GetSize()), out_vec, output_offset);
+				// Obtain the raw binary data from the result cell
+				auto val = result->GetStringRef(row_offset, output_idx);
+				parser.SetBuffer(data_ptr_cast(val.GetDataWriteable()), val.GetSize());
+
+				if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
+					PostgresType ctid_type;
+					ctid_type.info = PostgresTypeAnnotation::CTID;
+					parser.ParseValue(LogicalType::BIGINT, ctid_type, NumericCast<int32_t>(val.GetSize()), out_vec,
+					                  output_offset);
+				} else {
+					parser.ParseValue(bind_data.types[col_idx], bind_data.postgres_types[col_idx],
+					                  NumericCast<int32_t>(val.GetSize()), out_vec, output_offset);
+				}
 			}
 		}
 	}
 	output.SetChildCardinality(output_offset);
-
-	bool finished = row_offset >= result->Count();
-	if (finished) {
-		FreeBuffer();
-		return PostgresReadResult::FINISHED;
-	}
-	return PostgresReadResult::HAVE_MORE_TUPLES;
+	return finished ? PostgresReadResult::FINISHED : PostgresReadResult::HAVE_MORE_TUPLES;
 }
 
 } // namespace duckdb

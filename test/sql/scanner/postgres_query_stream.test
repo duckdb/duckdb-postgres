@@ -1,0 +1,306 @@
+# name: test/sql/scanner/postgres_query_stream.test
+# description: Results of plain queries (text and binary) are read from the server in chunks of rows
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the session state of pinned connections and pg_prepared_statements are checked: with a pooler in the transaction
+# mode (PgBouncer) the statements of a client connection can run on different server connections, and the pooler
+# keeps its own prepared statements there. See postgres_query_stream_pgbouncer.test
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS stream_tbl')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE stream_tbl (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY COPY_BINARY
+
+# results that end before, at and after the boundaries of the row chunks (2048 rows)
+
+foreach rows 0 1 2047 2048 2049 4095 4096 4097 10000
+
+query IIII
+SELECT count(*) = {rows}, coalesce(min(i), 1) = 1, coalesce(max(i), 0) = {rows}, coalesce(sum(i), 0) = {rows} * ({rows} + 1) // 2
+FROM postgres_query('s', 'SELECT i FROM generate_series(1, {rows}) i', query_mode='{mode}')
+----
+true	true	true	true
+
+endloop
+
+# NULLs and strings are read correctly from all chunks
+
+query IIIII
+SELECT count(*), count(s), sum(length(s)), sum(i), count(DISTINCT s)
+FROM postgres_query('s', 'SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE repeat(''v'', i % 50) || i END AS s
+    FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+10000	6667	189248	50005000	6667
+
+# an error that is raised by the server after it has sent a part of the rows is reported
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / (5000 - i) AS v FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+division by zero
+
+# the connection of the transaction can be used after the error
+
+statement ok
+BEGIN
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / (5000 - i) AS v FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+division by zero
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+10000
+
+# pinned connection: it keeps the session state and can run queries after an error in the middle of the result
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL postgres_execute('s', 'SET duckdb_test.stream_marker = 42', connection=getvariable('conn'))
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / (5000 - i) AS v FROM generate_series(1, 10000) i', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+division by zero
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.stream_marker'') AS marker, count(*) AS cnt
+    FROM generate_series(1, 10)', query_mode='{mode}', connection=getvariable('conn'))
+----
+42	10
+
+# pinned connection: a scan that is stopped before the end of the result (the filter prevents the pushdown of the
+# limit) leaves the connection usable, the rows that were not read are discarded
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 100000) i', query_mode='{mode}',
+    connection=getvariable('conn')) WHERE i > 0 LIMIT 1
+----
+1
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.stream_marker'') AS marker, count(*) AS cnt
+    FROM generate_series(1, 10)', query_mode='{mode}', connection=getvariable('conn'))
+----
+42	10
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# a scan that is stopped before the end of the result does not break the transaction it runs in: the changes made
+# before it are kept and the statements after it are executed
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.stream_tbl VALUES (1)
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 100000) i', query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+statement ok
+INSERT INTO s.stream_tbl VALUES (2)
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM stream_tbl', query_mode='{mode}')
+----
+2
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), sum(i) FROM s.stream_tbl
+----
+2	3
+
+statement ok
+DELETE FROM s.stream_tbl
+
+# the rows are read while the server produces them: the scan below is stopped after the first chunk, long before
+# the server gets to the row that fails
+
+query I
+SELECT v FROM postgres_query('s', 'SELECT 1 / (1000000 - i) AS v FROM generate_series(1, 2000000) i', query_mode='{mode}')
+WHERE v >= 0 LIMIT 1
+----
+0
+
+endloop
+
+# query parameters: the statement prepared in bind is executed, it is closed when the scan ends
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL postgres_execute('s', 'SET duckdb_test.stream_marker = 43', connection=getvariable('conn'))
+
+# the result is read to the end
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i /* m_stream_end_{mode} */ FROM generate_series(1, $1::INTEGER) i',
+    params=row(10000), query_mode='{mode}', connection=getvariable('conn'))
+----
+10000	50005000
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.stream_marker'') AS marker, count(*) AS cnt
+    FROM pg_prepared_statements WHERE statement LIKE ''%m_stream'' || ''_end_{mode}%''', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+43	0
+
+# the scan is stopped before the end of the result
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i /* m_stream_stop_{mode} */ FROM generate_series(1, $1::INTEGER) i',
+    params=row(100000), query_mode='{mode}', connection=getvariable('conn')) WHERE i > 0 LIMIT 1
+----
+1
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.stream_marker'') AS marker, count(*) AS cnt
+    FROM pg_prepared_statements WHERE statement LIKE ''%m_stream'' || ''_stop_{mode}%''', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+43	0
+
+# the query fails after a part of the rows was read
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / ($1::INTEGER - i) AS v /* m_stream_fail_{mode} */
+    FROM generate_series(1, 10000) i', params=row(5000), query_mode='{mode}', connection=getvariable('conn'))
+----
+division by zero
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.stream_marker'') AS marker, count(*) AS cnt
+    FROM pg_prepared_statements WHERE statement LIKE ''%m_stream'' || ''_fail_{mode}%''', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+43	0
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# in a transaction: a stopped scan does not break it
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.stream_tbl VALUES (1)
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(100000),
+    query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM stream_tbl WHERE i = $1::INTEGER', params=row(1), query_mode='{mode}')
+----
+1
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), sum(i) FROM s.stream_tbl
+----
+1	1
+
+statement ok
+DELETE FROM s.stream_tbl
+
+endloop
+
+# query parameters select the binary plain query mode unless another mode is specified
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(10000))
+----
+10000	50005000
+
+# attached table scans: the text protocol and the binary plain queries
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO stream_tbl SELECT i FROM generate_series(1, 10000) i')
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY COPY_BINARY
+
+statement ok
+SET pg_query_mode='{mode}'
+
+query III
+SELECT count(*), sum(i), count(DISTINCT i) FROM s.stream_tbl
+----
+10000	50005000	10000
+
+# with a filter that is pushed down
+
+query II
+SELECT count(*), sum(i) FROM s.stream_tbl WHERE i > 5000
+----
+5000	37502500
+
+# two scans of the same database in a query
+
+query II
+SELECT count(*), sum(a.i + b.i) FROM s.stream_tbl a JOIN s.stream_tbl b USING (i)
+----
+10000	100010000
+
+query I
+SELECT i FROM s.stream_tbl WHERE i % 2 = 0 ORDER BY i LIMIT 3
+----
+2
+4
+6
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+SET pg_use_text_protocol=true
+
+query III
+SELECT count(*), sum(i), count(DISTINCT i) FROM s.stream_tbl
+----
+10000	50005000	10000
+
+statement ok
+RESET pg_use_text_protocol
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE stream_tbl')

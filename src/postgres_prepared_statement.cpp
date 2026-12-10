@@ -54,6 +54,7 @@ void PostgresPreparedStatement::Destroy(PostgresConnection &con) {
 		return;
 	}
 
+	con.DiscardActiveStream();
 	auto conn_lock = con.Lock();
 	auto conn = con.GetConn();
 	PostgresResult close_result(PQclosePrepared(conn, name.c_str()));

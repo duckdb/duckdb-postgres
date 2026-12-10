@@ -299,6 +299,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	}
 
 	auto query_mode = ResolveQueryMode(context, input, param_values);
+	con.DiscardActiveStream();
 	auto conn_lock = con.Lock();
 	auto conn = con.GetConn();
 	// prepare execution of the query to figure out the result types and names

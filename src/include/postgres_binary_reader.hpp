@@ -39,9 +39,6 @@ private:
 	PostgresBinaryParser parser;
 	// copy mode
 	data_ptr_t buffer = nullptr;
-	// plain mode
-	unique_ptr<PostgresResult> result;
-	idx_t row_offset = 0;
 };
 
 } // namespace duckdb
