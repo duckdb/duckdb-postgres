@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include "postgres_oauth.hpp"
 #include "postgres_filter_pushdown.hpp"
@@ -451,7 +452,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		for (auto column_id : input.column_ids) {
 			types.push_back(column_id == COLUMN_IDENTIFIER_ROW_ID ? LogicalType::BIGINT : bind_data.types[column_id]);
 		}
-		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+		// the collection is allocated by the buffer manager: it is subject to the memory limit and can be spilled
+		// to disk
+		auto materialized = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), types);
 		DataChunk scan_chunk;
 		scan_chunk.Initialize(Allocator::Get(context), types);
 

@@ -18,6 +18,7 @@
 namespace duckdb {
 class PostgresConnection;
 class PostgresPreparedStatement;
+class PostgresResultStream;
 struct PostgresBindData;
 
 enum class PostgresReadResult { FINISHED, HAVE_MORE_TUPLES };
@@ -25,10 +26,9 @@ enum class PostgresReadResult { FINISHED, HAVE_MORE_TUPLES };
 struct PostgresResultReader {
 	explicit PostgresResultReader(PostgresConnection &con_p, const vector<column_t> &column_ids,
 	                              const PostgresBindData &bind_data,
-	                              optional_ptr<PostgresPreparedStatement> prepared_statement_p = nullptr)
-	    : con(con_p), column_ids(column_ids), bind_data(bind_data), prepared_statement(prepared_statement_p) {
-	}
-	virtual ~PostgresResultReader() = default;
+	                              optional_ptr<PostgresPreparedStatement> prepared_statement_p = nullptr);
+	//! Discards the rows that were not read from the server and closes the statement prepared in bind
+	virtual ~PostgresResultReader();
 
 	PostgresConnection &GetConn() {
 		return con;
@@ -39,8 +39,13 @@ public:
 	virtual PostgresReadResult Read(DataChunk &result) = 0;
 
 protected:
-	//! Runs the query, executing the statement prepared in bind instead if it was not used yet and the query matches
-	unique_ptr<PostgresResult> Query(ClientContext &context, const string &sql, int format);
+	//! Runs the query, executing the statement prepared in bind instead if it was not used yet and the query matches.
+	//! The result is not read into the memory as a whole, it is read from the server in chunks of rows with
+	//! NextResultChunk, the connection cannot run other commands until all rows are read
+	void BeginStream(ClientContext &context, const string &sql, int format);
+	//! Makes 'result' the next chunk of rows of the query started with BeginStream and resets 'row_offset', returns
+	//! false when there are no more rows
+	bool NextResultChunk();
 	//! Closes the statement prepared in bind if this reader has it and it was not closed yet
 	void DestroyPreparedStatement();
 
@@ -50,6 +55,12 @@ protected:
 	const PostgresBindData &bind_data;
 	//! Statement prepared on con, executed instead of the query if the query matches it
 	optional_ptr<PostgresPreparedStatement> prepared_statement;
+	//! Result of the query started with BeginStream, set until all its rows are read
+	unique_ptr<PostgresResultStream> stream;
+	//! Current chunk of rows of the stream
+	unique_ptr<PostgresResult> result;
+	//! Next row to read in the current chunk
+	idx_t row_offset = 0;
 };
 
 } // namespace duckdb

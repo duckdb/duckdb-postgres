@@ -1,0 +1,356 @@
+# name: test/sql/scanner/postgres_query_stream_pgbouncer.test
+# description: Reading results in chunks of rows and materialized scans through a pooler in the transaction mode (PgBouncer)
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# This test also runs with a direct connection. It only relies on what a pooler in the transaction mode keeps: a
+# client connection that stops reading a result in the middle (the scan is stopped or fails) must leave the server
+# connection ready for the next client, and the statements of an explicit transaction run on the same server
+# connection. It does not check the session state and the prepared statements of the server connections, see
+# postgres_query_stream.test and scan_materialize_memory_limit.test_slow for that.
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS stream_pgbouncer_tbl')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE stream_pgbouncer_tbl (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY COPY_BINARY
+
+# results that end before, at and after the boundaries of the row chunks (2048 rows)
+
+foreach rows 0 1 2047 2048 2049 4096 10000
+
+query IIII
+SELECT count(*) = {rows}, coalesce(min(i), 1) = 1, coalesce(max(i), 0) = {rows}, coalesce(sum(i), 0) = {rows} * ({rows} + 1) // 2
+FROM postgres_query('s', 'SELECT i FROM generate_series(1, {rows}) i', query_mode='{mode}')
+----
+true	true	true	true
+
+endloop
+
+query IIIII
+SELECT count(*), count(s), sum(length(s)), sum(i), count(DISTINCT s)
+FROM postgres_query('s', 'SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE repeat(''v'', i % 50) || i END AS s
+    FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+10000	6667	189248	50005000	6667
+
+# a scan that is stopped before the end of the result (the filter prevents the pushdown of the limit): the rows that
+# were not read are discarded, the next queries get their own results
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 100000) i', query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+10000	50005000
+
+# the same when the server fails in the middle of the result
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / (5000 - i) AS v FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+division by zero
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+10000	50005000
+
+# the rows are read while the server produces them: the scan below is stopped after the first chunk, long before
+# the server gets to the row that fails
+
+query I
+SELECT v FROM postgres_query('s', 'SELECT 1 / (1000000 - i) AS v FROM generate_series(1, 2000000) i', query_mode='{mode}')
+WHERE v >= 0 LIMIT 1
+----
+0
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10) i', query_mode='{mode}')
+----
+10
+
+# pinned connection
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 100000) i', query_mode='{mode}',
+    connection=getvariable('conn')) WHERE i > 0 LIMIT 1
+----
+1
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / (5000 - i) AS v FROM generate_series(1, 10000) i', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+division by zero
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+10000	50005000
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# a scan that is stopped before the end of the result does not break the transaction it runs in: the changes made
+# before it are kept and the statements after it are executed
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.stream_pgbouncer_tbl VALUES (1)
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, 100000) i', query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+statement ok
+INSERT INTO s.stream_pgbouncer_tbl VALUES (2)
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM stream_pgbouncer_tbl', query_mode='{mode}')
+----
+2
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), sum(i) FROM s.stream_pgbouncer_tbl
+----
+2	3
+
+# a failure in the middle of the result aborts the transaction, the connection is usable after the rollback
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.stream_pgbouncer_tbl VALUES (3)
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / (5000 - i) AS v FROM generate_series(1, 10000) i', query_mode='{mode}')
+----
+division by zero
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(i) FROM s.stream_pgbouncer_tbl
+----
+2	3
+
+statement ok
+DELETE FROM s.stream_pgbouncer_tbl
+
+endloop
+
+# query parameters: the statement prepared in bind is executed, it is closed when the scan ends
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(10000),
+    query_mode='{mode}')
+----
+10000	50005000
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(100000),
+    query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / ($1::INTEGER - i) AS v FROM generate_series(1, 10000) i',
+    params=row(5000), query_mode='{mode}')
+----
+division by zero
+
+# the same statement text again: it is prepared and executed again
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(5000),
+    query_mode='{mode}')
+----
+5000	12502500
+
+# pinned connection
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(100000),
+    query_mode='{mode}', connection=getvariable('conn')) WHERE i > 0 LIMIT 1
+----
+1
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 / ($1::INTEGER - i) AS v FROM generate_series(1, 10000) i',
+    params=row(5000), query_mode='{mode}', connection=getvariable('conn'))
+----
+division by zero
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(10000),
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+10000	50005000
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# in a transaction: a stopped scan does not break it
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.stream_pgbouncer_tbl VALUES (1)
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM generate_series(1, $1::INTEGER) i', params=row(100000),
+    query_mode='{mode}') WHERE i > 0 LIMIT 1
+----
+1
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT i FROM stream_pgbouncer_tbl WHERE i = $1::INTEGER', params=row(1),
+    query_mode='{mode}')
+----
+1
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), sum(i) FROM s.stream_pgbouncer_tbl
+----
+1	1
+
+statement ok
+DELETE FROM s.stream_pgbouncer_tbl
+
+endloop
+
+# attached table scans
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO stream_pgbouncer_tbl SELECT i FROM generate_series(1, 10000) i')
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY COPY_BINARY
+
+statement ok
+SET pg_query_mode='{mode}'
+
+query III
+SELECT count(*), sum(i), count(DISTINCT i) FROM s.stream_pgbouncer_tbl
+----
+10000	50005000	10000
+
+query II
+SELECT count(*), sum(i) FROM s.stream_pgbouncer_tbl WHERE i > 5000
+----
+5000	37502500
+
+query I
+SELECT i FROM s.stream_pgbouncer_tbl WHERE i % 2 = 0 LIMIT 1
+----
+2
+
+# more than one scan of the same database in a query: the scans are materialized
+
+query II
+SELECT count(*), sum(a.i + b.i) FROM s.stream_pgbouncer_tbl a JOIN s.stream_pgbouncer_tbl b USING (i)
+----
+10000	100010000
+
+query II
+SELECT count(*), sum(a.i + b.i)
+FROM postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i') a
+JOIN postgres_query('s', 'SELECT i FROM generate_series(1, 10000) i') b USING (i)
+----
+10000	100010000
+
+endloop
+
+# a materialized scan that fails with the memory limit in the middle of the result (about 45MB of rows, no temp
+# directory to spill them to)
+
+statement ok
+SET threads=1
+
+statement ok
+SET temp_directory=''
+
+statement ok
+SET memory_limit='20MB'
+
+foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY COPY_BINARY
+
+statement ok
+SET pg_query_mode='{mode}'
+
+statement error
+SELECT count(*), sum(length(a.s))
+FROM postgres_query('s', 'SELECT i AS id, repeat(''x'', 100) || i AS s FROM generate_series(1, 400000) i') a,
+    postgres_query('s', 'SELECT 1 AS one') b
+----
+Out of Memory Error
+
+query II
+SELECT count(*), sum(i) FROM s.stream_pgbouncer_tbl
+----
+10000	50005000
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement error
+SELECT count(*), sum(length(a.s))
+FROM postgres_query('s', 'SELECT i AS id, repeat(''x'', 100) || i AS s FROM generate_series(1, 400000) i',
+    connection=getvariable('conn')) a, s.stream_pgbouncer_tbl b
+WHERE a.id = b.i
+----
+Out of Memory Error
+
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i FROM stream_pgbouncer_tbl', connection=getvariable('conn'))
+----
+10000	50005000
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+RESET memory_limit
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE stream_pgbouncer_tbl')

@@ -26,7 +26,6 @@ public:
 	PostgresReadResult Read(DataChunk &result) override;
 
 private:
-	void Reset();
 	void ConvertVector(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
 	void ConvertList(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
 	void ConvertStruct(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
@@ -36,8 +35,6 @@ private:
 private:
 	ClientContext &context;
 	DataChunk scan_chunk;
-	unique_ptr<PostgresResult> result;
-	idx_t row_offset = 0;
 };
 
 } // namespace duckdb

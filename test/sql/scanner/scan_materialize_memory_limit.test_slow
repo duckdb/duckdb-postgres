@@ -1,0 +1,150 @@
+# name: test/sql/scanner/scan_materialize_memory_limit.test_slow
+# description: Materialized Postgres scans are stored in the DuckDB buffer manager and respect memory_limit
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the session state of a pinned connection is checked: with a pooler in the transaction mode (PgBouncer) the
+# statements of a client connection can run on different server connections. See postgres_query_stream_pgbouncer.test
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS mat_big')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS mat_copy')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS mat_small')
+
+# 1M rows, ~110MB of string data
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE mat_big AS SELECT i AS id, (repeat(''x'', 100) || i)::VARCHAR AS s FROM generate_series(0, 999999) i')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE mat_copy (id INTEGER, s VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE mat_small AS SELECT i AS id FROM generate_series(0, 999) i')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET threads=1
+
+statement ok
+SET memory_limit='50MB'
+
+# without a temp directory the materialized result cannot be spilled, a query with more than one scan of the same
+# attached database materializes them
+
+statement ok
+SET temp_directory=''
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode='{mode}'
+
+statement error
+SELECT count(*), sum(length(a.s)) FROM postgres_query('s', 'SELECT id, s FROM mat_big') a, postgres_query('s', 'SELECT 1 AS one') b
+----
+Out of Memory Error
+
+# the rows that were not read are discarded after the failure, the connections can be used for further queries
+
+query I
+SELECT count(*) FROM s.mat_small
+----
+1000
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL postgres_execute('s', 'SET duckdb_test.mat_marker = 42', connection=getvariable('conn'))
+
+statement error
+SELECT count(*), sum(length(a.s)) FROM postgres_query('s', 'SELECT id, s FROM mat_big', connection=getvariable('conn')) a, s.mat_small b
+WHERE a.id = b.id
+----
+Out of Memory Error
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.mat_marker'') AS marker, count(*) AS cnt FROM mat_small',
+    connection=getvariable('conn'))
+----
+42	1000
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+endloop
+
+# with a temp directory the materialized result is spilled to disk
+
+statement ok
+SET temp_directory='{TEST_DIR}/pg_materialize_spill'
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode='{mode}'
+
+query II
+SELECT count(*), sum(length(a.s)) FROM postgres_query('s', 'SELECT id, s FROM mat_big') a, postgres_query('s', 'SELECT 1 AS one') b
+----
+1000000	105888890
+
+# both sides of the join are materialized
+
+query III
+SELECT count(*), sum(length(a.s)), sum(length(b.s))
+FROM postgres_query('s', 'SELECT id, s FROM mat_big') a JOIN postgres_query('s', 'SELECT id, s FROM mat_big') b USING (id)
+----
+1000000	105888890	105888890
+
+# scans in an INSERT into the same attached database are materialized
+
+query I
+INSERT INTO s.mat_copy SELECT * FROM s.mat_big
+----
+1000000
+
+query II
+SELECT count(*), sum(length(s)) FROM s.mat_copy
+----
+1000000	105888890
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE mat_copy')
+
+# empty materialized result
+
+query II
+SELECT count(*), sum(length(a.s)) FROM postgres_query('s', 'SELECT id, s FROM mat_big WHERE id < 0') a, postgres_query('s', 'SELECT 1 AS one') b
+----
+0	NULL
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+RESET memory_limit
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE mat_copy')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE mat_big')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE mat_small')
