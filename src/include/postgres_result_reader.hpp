@@ -24,7 +24,7 @@ struct PostgresBindData;
 enum class PostgresReadResult { FINISHED, HAVE_MORE_TUPLES };
 
 struct PostgresResultReader {
-	explicit PostgresResultReader(PostgresConnection &con_p, const vector<column_t> &column_ids,
+	explicit PostgresResultReader(ClientContext &context, PostgresConnection &con_p, const vector<column_t> &column_ids,
 	                              const PostgresBindData &bind_data,
 	                              optional_ptr<PostgresPreparedStatement> prepared_statement_p = nullptr);
 	//! Discards the rows that were not read from the server and closes the statement prepared in bind
@@ -50,6 +50,8 @@ protected:
 	void DestroyPreparedStatement();
 
 protected:
+	//! The client context of the scan: the waits for the server are stopped when its query is interrupted
+	ClientContext &context;
 	PostgresConnection &con;
 	const vector<column_t> &column_ids;
 	const PostgresBindData &bind_data;

@@ -6,10 +6,11 @@
 
 namespace duckdb {
 
-PostgresResultReader::PostgresResultReader(PostgresConnection &con_p, const vector<column_t> &column_ids,
-                                           const PostgresBindData &bind_data,
+PostgresResultReader::PostgresResultReader(ClientContext &context_p, PostgresConnection &con_p,
+                                           const vector<column_t> &column_ids, const PostgresBindData &bind_data,
                                            optional_ptr<PostgresPreparedStatement> prepared_statement_p)
-    : con(con_p), column_ids(column_ids), bind_data(bind_data), prepared_statement(prepared_statement_p) {
+    : context(context_p), con(con_p), column_ids(column_ids), bind_data(bind_data),
+      prepared_statement(prepared_statement_p) {
 }
 
 PostgresResultReader::~PostgresResultReader() {
@@ -33,7 +34,17 @@ void PostgresResultReader::BeginStream(ClientContext &context, const string &sql
 	if (prepared_statement && !prepared_statement->IsDestroyed() && !prepared_statement->IsUnnamed() &&
 	    prepared_statement->GetQuery() == sql) {
 		// the statement is closed after the last row is read, the connection cannot run commands before that
-		stream = con.QueryStmtStream(context, *prepared_statement, bind_data.params, format);
+		try {
+			stream = con.QueryStmtStream(context, *prepared_statement, bind_data.params, format);
+		} catch (...) {
+			// the query has failed or was interrupted, the connection can run commands again
+			try {
+				DestroyPreparedStatement();
+			} catch (...) {
+				// suppress
+			}
+			throw;
+		}
 		return;
 	}
 	// the query was modified, the statement will not be used

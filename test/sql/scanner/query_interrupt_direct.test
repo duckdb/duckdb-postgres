@@ -1,0 +1,171 @@
+# name: test/sql/scanner/query_interrupt_direct.test
+# description: An interrupted query is cancelled on the server and its connection keeps the session state
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the session state of the server connections, pg_stat_activity and pg_prepared_statements are checked: with a
+# pooler in the transaction mode (PgBouncer) the statements of a client connection can run on different server
+# connections, and the pooler keeps its own prepared statements there. See query_interrupt.test_slow
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL postgres_execute('s', 'SET duckdb_test.interrupt_marker = 42', connection=getvariable('conn'))
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+# pinned connection: the server does not return the first row, stops returning the rows, returns them without delays
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep(60) /* interrupt_direct_{mode} */', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i + (pg_sleep(CASE WHEN i > 10000 THEN 0.01 ELSE 0 END) IS NULL)::INTEGER AS i
+    /* interrupt_direct_{mode} */ FROM generate_series(1, 20000) i', query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i /* interrupt_direct_{mode} */ FROM generate_series(1, 1000000000) i',
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+# connections of the pool
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep(60) /* interrupt_direct_{mode} */', query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i /* interrupt_direct_{mode} */ FROM generate_series(1, 1000000000) i',
+    query_mode='{mode}')
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i /* interrupt_direct_{mode} */ FROM generate_series(1, 1000000000) i',
+    query_mode='{mode}') a, postgres_query('s', 'SELECT 1 AS one', query_mode='{mode}') b
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+# the pinned connection is the same session, the cancelled statements do not run on the server (the marker of the
+# query below is built with || so the query does not match itself)
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.interrupt_marker'') AS marker, count(*) AS cnt
+    FROM pg_stat_activity WHERE query LIKE ''%interrupt'' || ''_direct_{mode}%'' AND state <> ''idle''',
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+42	0
+
+endloop
+
+# query parameters: the statement prepared in bind is closed when its execution is interrupted
+
+foreach mode PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET VARIABLE started = epoch_ms(now())
+
+statement ok
+SET max_execution_time=300
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep($1::INTEGER) /* interrupt_stmt_{mode} */', params=row(60),
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT count(*) FROM postgres_query('s', 'SELECT i /* interrupt_stmt_{mode} */ FROM generate_series(1, $1::INTEGER) i',
+    params=row(1000000000), query_mode='{mode}', connection=getvariable('conn'))
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 20000
+----
+true
+
+query II
+FROM postgres_query('s', 'SELECT current_setting(''duckdb_test.interrupt_marker'') AS marker, count(*) AS cnt
+    FROM pg_prepared_statements WHERE statement LIKE ''%interrupt'' || ''_stmt_{mode}%''', query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+42	0
+
+endloop
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# the interrupted queries are logged
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+SET max_execution_time=300
+
+statement error
+CALL postgres_execute('s', 'SELECT pg_sleep(60) /* interrupt_log_command */', prepare=FALSE)
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep(60) /* interrupt_log_rows */', query_mode='PLAIN_QUERY_TEXT')
+----
+Query exceeded maximum execution time
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT pg_sleep(60) /* interrupt_log_copy */', query_mode='COPY_BINARY')
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query = 'SELECT pg_sleep(60) /* interrupt_log_command */'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'SELECT %interrupt_log_rows%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (%interrupt_log_copy%'
+----
+1

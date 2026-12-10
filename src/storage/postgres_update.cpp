@@ -37,11 +37,11 @@ public:
 	idx_t update_count;
 	bool copy_is_active = false;
 
-	void FinishCopyTo(PostgresConnection &connection) {
+	void FinishCopyTo(ClientContext &context, PostgresConnection &connection) {
 		if (!copy_is_active) {
 			return;
 		}
-		connection.FinishCopyTo(copy_state);
+		connection.FinishCopyTo(context, copy_state);
 		copy_is_active = false;
 	}
 };
@@ -159,7 +159,7 @@ SinkResultType PostgresUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 	}
 	connection.CopyChunk(context.client, gstate.copy_state, gstate.insert_chunk, gstate.varchar_chunk);
 	if (!keep_copy_alive) {
-		gstate.FinishCopyTo(connection);
+		gstate.FinishCopyTo(context.client, connection);
 	}
 	gstate.update_count += chunk.size();
 	return SinkResultType::NEED_MORE_INPUT;
@@ -173,7 +173,7 @@ SinkFinalizeType PostgresUpdate::Finalize(Pipeline &pipeline, Event &event, Clie
 	auto &gstate = input.global_state.Cast<PostgresUpdateGlobalState>();
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
 	auto &connection = transaction.GetConnection();
-	gstate.FinishCopyTo(connection);
+	gstate.FinishCopyTo(context, connection);
 	// merge the update_info table into the actual table (i.e. perform the actual update)
 	connection.Execute(context, gstate.update_sql);
 	return SinkFinalizeType::READY;

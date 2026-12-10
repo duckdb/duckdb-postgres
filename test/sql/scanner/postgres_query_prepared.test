@@ -241,6 +241,20 @@ WHERE query LIKE 'SELECT "executions", "b", "a" FROM (SELECT 51 AS a, 52 AS b, %
 ----
 1
 
+# the statement is closed when the bind fails after the statement was prepared
+
+statement error
+FROM postgres_query('s', 'SELECT $1::INTEGER AS a /* m_pinned_bind_fail_{mode} */', params=row(1, 2), query_mode='{mode}',
+    connection=getvariable('conn'))
+----
+Incorrect number of parameters specified, expected: 1, actual: 2
+
+query I
+FROM postgres_query('s', 'SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE ''%m_pinned'' || ''_bind_fail_{mode}%''',
+    query_mode='{mode}', connection=getvariable('conn'))
+----
+0
+
 statement ok
 SELECT postgres_close_pinned_connection('s', getvariable('conn'))
 
