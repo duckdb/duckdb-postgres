@@ -42,13 +42,19 @@ public:
 	                                 const string &table = string());
 	static string GetInitializeQueryInformationSchema(const string &schema = string(), const string &table = string());
 	static string GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table = string());
+	//! Query that returns the snapshot of the server (it changes when a transaction that has written something
+	//! completes), empty if the staleness check of the tables cannot use it
+	static string GetSnapshotQuery(ClientContext &context, PostgresVersion version);
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	bool SupportReload() const override {
 		return true;
 	}
-	string GetStalenessQuery(ClientContext &context) const override;
+	PostgresStalenessMode StalenessMode(ClientContext &context) const override;
+	string GetStalenessQuery(ClientContext &context, const string &table_name) const override;
+	string GetSnapshotQuery(ClientContext &context) const override;
+	void VerifyPreloadedEntries(const PostgresStalenessCheck &check) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, RenameTableInfo &info);
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, RenameColumnInfo &info);
@@ -64,6 +70,12 @@ protected:
 	                                  PostgresResult &result, idx_t row, PostgresTableInfo &table_info);
 
 	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
+	//! Runs the query that loads tables (GetInitializeQuery)
+	unique_ptr<PostgresResult> RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
+	                                        const string &query);
+	//! The table that the result of GetInitializeQuery describes, nullptr if the result is empty
+	static unique_ptr<PostgresTableInfo> GetTableInfo(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
+	                                                  const string &table_name, PostgresResult &result);
 
 private:
 	string GetAlterTablePrefix(ClientContext &context, PostgresTransaction &transaction, const string &name);

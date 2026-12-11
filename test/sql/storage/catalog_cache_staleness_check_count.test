@@ -1,0 +1,449 @@
+# name: test/sql/storage/catalog_cache_staleness_check_count.test
+# description: The staleness check runs once per statement and loads only the tables that have changed, also in an explicit transaction
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS staleness_count_t1')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS staleness_count_t2')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS staleness_count_t3')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_count_t1 (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_count_t2 (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO staleness_count_t1 VALUES (1, 2)')
+
+query II
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2
+
+query II
+SELECT * FROM s.public.staleness_count_t2
+----
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+# The check reads the snapshot of the server and the revision marker of the table that is looked up.
+# The tables are schema qualified: the default schema of DuckDB ("main") is searched otherwise, the test database
+# has such a schema, and a table that is not found in the cache is looked up in Postgres.
+# A table (or all the tables of a schema) is loaded with a query that reads pg_attribute.attnotnull
+
+# ---------------------------------------------------------------------------
+# One check per statement: the table is looked up several times while the statement is planned
+# ---------------------------------------------------------------------------
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%staleness_count_t1%'
+----
+0
+
+# the same for a scan that is not pushed down as a whole
+statement ok
+CALL truncate_duckdb_logs()
+
+query III
+SELECT * FROM s.public.staleness_count_t1, range(1)
+----
+1	2	0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%'
+----
+1
+
+# two tables: the second one is not checked when nothing was committed since it was checked the last time
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1 t1 JOIN s.public.staleness_count_t2 t2 USING (a)
+----
+0
+
+query I
+SELECT count(*) BETWEEN 1 AND 2 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%'
+----
+true
+
+# a prepared statement is checked when it is executed
+statement ok
+PREPARE staleness_count_stmt AS SELECT a FROM s.public.staleness_count_t1 WHERE b = ?
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+EXECUTE staleness_count_stmt(2)
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%'
+----
+1
+
+# ---------------------------------------------------------------------------
+# Only the table that has changed is loaded again, once
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE staleness_count_t1 RENAME COLUMN b TO b2')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT b2 FROM s.public.staleness_count_t1
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%relname=''staleness_count_t1''%'
+----
+1
+
+# not all the tables of the schema
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%' AND query NOT LIKE '%relname=%'
+----
+0
+
+# ---------------------------------------------------------------------------
+# A change of a table that does not change its definition
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('ext', 'TRUNCATE staleness_count_t2')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%'
+----
+0
+
+# ---------------------------------------------------------------------------
+# Explicit transaction: a table that was changed after the transaction has taken its snapshot in Postgres is
+# loaded again once, as it is now (Postgres runs the statements of the transaction with the current catalog)
+# ---------------------------------------------------------------------------
+statement ok
+BEGIN
+
+# starts the Postgres transaction (a table that the transaction has read cannot be changed)
+query I
+SELECT count(*) FROM s.public.staleness_count_t2
+----
+0
+
+# another connection: the statement is committed right away
+statement ok con2
+CALL postgres_execute('ext', 'ALTER TABLE staleness_count_t1 ADD COLUMN c INTEGER')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query III
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2	NULL
+
+query III
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2	NULL
+
+query III
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2	NULL
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%relname=''staleness_count_t1''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%' AND query NOT LIKE '%relname=%'
+----
+0
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2	NULL
+
+# a transaction that has written something reads the catalog on its own connection (it has to see its own
+# changes): a table that someone else has changed since is loaded again once as well
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.public.staleness_count_t2 VALUES (7, 8)
+
+statement ok con2
+CALL postgres_execute('ext', 'COMMENT ON TABLE staleness_count_t1 IS ''changed''')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%relname=''staleness_count_t1''%'
+----
+1
+
+statement ok
+ROLLBACK
+
+# ---------------------------------------------------------------------------
+# The changes of the transaction itself: no check sees them before they are committed
+# ---------------------------------------------------------------------------
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.public.staleness_count_t3 (i INTEGER)
+
+statement ok
+INSERT INTO s.public.staleness_count_t3 VALUES (42)
+
+query I
+SELECT * FROM s.public.staleness_count_t3
+----
+42
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'staleness_count_t3'
+----
+1
+
+statement ok
+ROLLBACK
+
+statement error
+SELECT * FROM s.public.staleness_count_t3
+----
+does not exist
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'staleness_count_t3'
+----
+0
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.public.staleness_count_t2 ADD COLUMN j INTEGER
+
+query I
+SELECT j FROM s.public.staleness_count_t2
+----
+
+statement ok
+ROLLBACK
+
+# the column that was rolled back is not in the cache
+statement error
+SELECT j FROM s.public.staleness_count_t2
+----
+not found
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.public.staleness_count_t2 ADD COLUMN j INTEGER
+
+statement ok
+COMMIT
+
+query I
+SELECT j FROM s.public.staleness_count_t2
+----
+
+# ---------------------------------------------------------------------------
+# Listing the tables checks every schema once
+# ---------------------------------------------------------------------------
+statement ok
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_count_t3 (i INTEGER)')
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'staleness_count_t%' ORDER BY ALL
+----
+staleness_count_t1
+staleness_count_t2
+staleness_count_t3
+
+# the new table is the only one that is loaded
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%' AND query NOT LIKE '%relname=''staleness_count_t3''%'
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_attribute.xmin%nspname = ''public''%' AND query NOT LIKE '%relname =%'
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE staleness_count_t3')
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'staleness_count_t%' ORDER BY ALL
+----
+staleness_count_t1
+staleness_count_t2
+
+# ---------------------------------------------------------------------------
+# A custom staleness query is run once per statement as well
+# ---------------------------------------------------------------------------
+statement ok
+SET GLOBAL pg_staleness_query='SELECT pg_class.oid, relname, pg_class.xmin /* custom staleness */ FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN (''r'',''v'',''m'',''f'',''p'') AND pg_namespace.nspname = ${SCHEMA} ORDER BY pg_class.oid'
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1 t1 JOIN s.public.staleness_count_t2 t2 USING (a)
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%custom staleness%''public''%'
+----
+1
+
+# all the tables of the schema are loaded when the result of the query changes
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE staleness_count_t1 ADD COLUMN d INTEGER')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query IIII
+SELECT * FROM s.public.staleness_count_t1
+----
+1	2	NULL	NULL
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%''public''%' AND query NOT LIKE '%relname=%'
+----
+1
+
+# in a transaction as well, once
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t2
+----
+0
+
+statement ok con2
+CALL postgres_execute('ext', 'ALTER TABLE staleness_count_t1 ADD COLUMN e INTEGER')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t1
+----
+1
+
+query I
+SELECT count(*) FROM s.public.staleness_count_t2
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%''public''%' AND query NOT LIKE '%relname=%'
+----
+1
+
+statement ok
+COMMIT
+
+statement ok
+RESET GLOBAL pg_staleness_query
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE staleness_count_t1')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE staleness_count_t2')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

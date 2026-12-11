@@ -13,7 +13,7 @@ namespace duckdb {
 
 PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager,
                                          ClientContext &context)
-    : Transaction(manager, context), access_mode(postgres_catalog.access_mode),
+    : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
       isolation_level(postgres_catalog.isolation_level) {
 	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
 	connection = postgres_catalog.GetConnectionPool().Acquire();
@@ -43,14 +43,6 @@ void PostgresTransaction::Commit() {
 			                           "queries was cancelled when the query was interrupted");
 		}
 	}
-	vector<pair<reference<PostgresCatalogSet>, string>> to_promote;
-	{
-		lock_guard<mutex> l(pending_signatures_lock);
-		to_promote = std::move(pending_signatures);
-	}
-	for (auto &entry : to_promote) {
-		entry.first.get().PromoteStalenessSignature(std::move(entry.second));
-	}
 }
 void PostgresTransaction::Rollback() {
 	auto &con = GetConnectionRaw();
@@ -66,8 +58,6 @@ void PostgresTransaction::Rollback() {
 			con.QueryNoInterrupt(GetContext(), "ROLLBACK");
 		}
 	}
-	lock_guard<mutex> l(pending_signatures_lock);
-	pending_signatures.clear();
 }
 
 string PostgresTransaction::GetBeginTransactionQuery() {
@@ -110,6 +100,7 @@ PostgresConnection &PostgresTransaction::GetConnection() {
 	lock_guard<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
+		started_query = active_query;
 		string query = GetBeginTransactionQuery();
 		con.Execute(GetContext(), query);
 	}
@@ -133,6 +124,7 @@ unique_ptr<PostgresResult> PostgresTransaction::Query(const string &query) {
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
+		started_query = active_query;
 		string transaction_start = GetBeginTransactionQuery();
 		transaction_start += ";\n";
 		return con.Query(GetContext(), transaction_start + query);
@@ -157,12 +149,61 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientCon
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
+		started_query = active_query;
 		string transaction_start = GetBeginTransactionQuery();
 		transaction_start += ";\n";
 		return con.ExecuteQueries(context, transaction_start + queries);
 	}
 	guard.unlock();
 	return con.ExecuteQueries(context, queries);
+}
+
+bool PostgresTransaction::SeesCurrentCatalog() {
+	lock_guard<mutex> guard(transaction_state_lock);
+	if (transaction_state != PostgresTransactionState::TRANSACTION_STARTED) {
+		// the first query takes the snapshot
+		return true;
+	}
+	if (isolation_level == PostgresIsolationLevel::READ_COMMITTED) {
+		// every query has its own snapshot
+		return true;
+	}
+	// the snapshot was taken by the active statement
+	return started_query == active_query;
+}
+
+bool PostgresTransaction::HasWritten(ClientContext &context) {
+	if (has_written) {
+		return true;
+	}
+	if (access_mode == AccessMode::READ_ONLY) {
+		return false;
+	}
+	// a transaction gets its id when it writes something for the first time (also to the catalog)
+	auto version = postgres_catalog.GetPostgresVersion();
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return true;
+	}
+	string query;
+	if (version >= PostgresVersion(13, 0)) {
+		query = "SELECT pg_current_xact_id_if_assigned() IS NOT NULL";
+	} else if (version >= PostgresVersion(10, 0)) {
+		query = "SELECT txid_current_if_assigned() IS NOT NULL";
+	} else {
+		return true;
+	}
+	auto result = GetConnectionRaw().Query(context, query);
+	has_written = result->GetBool(0, 0);
+	return has_written;
+}
+
+vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(ClientContext &context,
+                                                                              const string &queries) {
+	if (SeesCurrentCatalog() || HasWritten(context)) {
+		return ExecuteQueries(context, queries);
+	}
+	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
+	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {
@@ -172,9 +213,81 @@ optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<Catalo
 	return ref;
 }
 
-void PostgresTransaction::StageStalenessSignature(PostgresCatalogSet &catalog_set, string signature) {
-	lock_guard<mutex> l(pending_signatures_lock);
-	pending_signatures.emplace_back(catalog_set, std::move(signature));
+void PostgresTransaction::SetReconciled(PostgresCatalogSet &catalog_set, const string &name, const string &signature,
+                                        idx_t checked_at) {
+	lock_guard<mutex> l(staleness_lock);
+	auto &entry = reconciled[make_pair(&catalog_set, name)];
+	if (entry.checked_at == MAXIMUM_QUERY_ID) {
+		// changed by this transaction
+		return;
+	}
+	entry.signature = signature;
+	entry.checked_at = checked_at;
+}
+
+bool PostgresTransaction::IsReconciled(PostgresCatalogSet &catalog_set, const string &name, const string &signature,
+                                       idx_t checked_at) {
+	lock_guard<mutex> l(staleness_lock);
+	auto entry = reconciled.find(make_pair(&catalog_set, name));
+	if (entry == reconciled.end()) {
+		return false;
+	}
+	if (entry->second.checked_at == MAXIMUM_QUERY_ID) {
+		return true;
+	}
+	if (entry->second.signature != signature) {
+		return false;
+	}
+	entry->second.checked_at = MaxValue<idx_t>(entry->second.checked_at, checked_at);
+	return true;
+}
+
+idx_t PostgresTransaction::ReconciledAt(PostgresCatalogSet &catalog_set, const string &name) {
+	lock_guard<mutex> l(staleness_lock);
+	auto entry = reconciled.find(make_pair(&catalog_set, name));
+	return entry == reconciled.end() ? 0 : entry->second.checked_at;
+}
+
+void PostgresTransaction::SetOwnChange(PostgresCatalogSet &catalog_set, const string &name) {
+	lock_guard<mutex> l(staleness_lock);
+	auto &entry = reconciled[make_pair(&catalog_set, name)];
+	entry.signature.clear();
+	entry.checked_at = MAXIMUM_QUERY_ID;
+}
+
+void PostgresTransaction::RecordLookup(PostgresCatalogSet &catalog_set, const string &name) {
+	idx_t query_number = active_query;
+	lock_guard<mutex> l(staleness_lock);
+	if (statement_lookups_query != query_number) {
+		statement_lookups.clear();
+		statement_lookups_query = query_number;
+	}
+	for (auto &lookup : statement_lookups) {
+		if (&lookup.first.get() == &catalog_set && lookup.second == name) {
+			return;
+		}
+	}
+	statement_lookups.emplace_back(catalog_set, name);
+}
+
+idx_t PostgresTransaction::InvalidateStatementLookups() {
+	idx_t query_number = active_query;
+	vector<pair<reference<PostgresCatalogSet>, string>> lookups;
+	{
+		lock_guard<mutex> l(staleness_lock);
+		if (statement_lookups_query != query_number) {
+			return 0;
+		}
+		lookups = std::move(statement_lookups);
+		statement_lookups.clear();
+	}
+	idx_t invalidated = 0;
+	for (auto &lookup : lookups) {
+		if (lookup.first.get().InvalidateEntry(lookup.second)) {
+			invalidated++;
+		}
+	}
+	return invalidated;
 }
 
 string PostgresTransaction::GetTemporarySchema() {
