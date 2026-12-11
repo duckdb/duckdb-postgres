@@ -1,0 +1,143 @@
+# name: test/sql/storage/catalog_cache_error_invalidation.test
+# description: Without the staleness check, a statement that fails because a cached table was changed outside of DuckDB removes the table from the cache: the next statement works
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_error_invalidation')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_error_invalidation_new')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_error_invalidation (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_error_invalidation VALUES (1, 2, 3)')
+
+query III
+SELECT * FROM s.ext_error_invalidation
+----
+1	2	3
+
+# a statement that is pushed down as a whole
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_error_invalidation DROP COLUMN b')
+
+statement error
+SELECT * FROM s.ext_error_invalidation
+----
+column "b" does not exist
+
+query II
+SELECT * FROM s.ext_error_invalidation
+----
+1	3
+
+# a scan of the table
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_error_invalidation RENAME COLUMN c TO c2')
+
+statement error
+SELECT * FROM s.ext_error_invalidation, range(1)
+----
+column "c" does not exist
+
+query III
+SELECT * FROM s.ext_error_invalidation, range(1)
+----
+1	3	0
+
+# a write
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_error_invalidation DROP COLUMN c2')
+
+statement error
+INSERT INTO s.ext_error_invalidation VALUES (10, 30)
+----
+column "c2"
+
+statement ok
+INSERT INTO s.ext_error_invalidation VALUES (10)
+
+# the table is loaded again when the tables are listed as well
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_error_invalidation RENAME COLUMN a TO a2')
+
+statement error
+SELECT * FROM s.ext_error_invalidation
+----
+column "a" does not exist
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'ext_error_invalidation'
+----
+a2
+
+query I
+SELECT * FROM s.ext_error_invalidation ORDER BY ALL
+----
+1
+10
+
+# a table that does not exist any more
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_error_invalidation RENAME TO ext_error_invalidation_new')
+
+statement error
+SELECT * FROM s.ext_error_invalidation
+----
+ext_error_invalidation" does not exist
+
+statement error
+SELECT * FROM s.ext_error_invalidation
+----
+Table with name ext_error_invalidation does not exist
+
+query I
+SELECT * FROM s.ext_error_invalidation_new ORDER BY ALL
+----
+1
+10
+
+# an error of the statement itself does not remove anything from the cache
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement error
+SELECT a2 + 'notanumber'::INTEGER FROM s.ext_error_invalidation_new
+----
+notanumber
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.ext_error_invalidation_new
+----
+2
+
+# the table was not loaded again
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%IN (''public'')%relname=''ext_error_invalidation_new''%'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_error_invalidation_new')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

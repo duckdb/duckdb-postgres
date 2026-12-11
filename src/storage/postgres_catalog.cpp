@@ -719,6 +719,26 @@ void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
 }
 
+void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {
+	lock_guard<mutex> l(staleness_snapshot_lock);
+	if (checked_at < staleness_snapshot_checked_at) {
+		return;
+	}
+	staleness_snapshot = snapshot;
+	staleness_snapshot_checked_at = checked_at;
+}
+
+bool PostgresCatalog::GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at) {
+	lock_guard<mutex> l(staleness_snapshot_lock);
+	if (staleness_snapshot.empty() || staleness_snapshot_checked_at <= query_number) {
+		// not read yet, or read before the statement has started
+		return false;
+	}
+	snapshot = staleness_snapshot;
+	checked_at = staleness_snapshot_checked_at;
+	return true;
+}
+
 void PostgresCatalog::RegisterSecretStorage() {
 	// SECRET_STORAGE_TABLE = '' is specified, in this case
 	// we don't even proble the DB

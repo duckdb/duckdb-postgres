@@ -143,6 +143,12 @@ public:
 	void ClearCache();
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 
+	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
+	//! PostgresStalenessCheck::checked_at of that check. Only the latest one is kept
+	void SetStalenessSnapshot(idx_t checked_at, const string &snapshot);
+	//! The snapshot that was read after the statement with this query number has started, if any
+	bool GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at);
+
 	//! Whether or not this catalog should search a specific type with the standard priority
 	CatalogLookupBehavior CatalogTypeLookupRule(CatalogType type) const override {
 		switch (type) {
@@ -185,6 +191,11 @@ private:
 	string connect_display;
 	//! The CONNECT sessions of the clients
 	std::shared_ptr<dbconnector::connect::ConnectSessions<PostgresConnection>> connect_sessions;
+
+	//! See SetStalenessSnapshot
+	mutex staleness_snapshot_lock;
+	string staleness_snapshot;
+	idx_t staleness_snapshot_checked_at = 0;
 
 	PostgresAwsRdsTokenConfig rds_token_config;
 	std::mutex rds_token_mutex;

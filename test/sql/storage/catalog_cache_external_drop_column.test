@@ -1,0 +1,207 @@
+# name: test/sql/storage/catalog_cache_external_drop_column.test
+# description: With pg_staleness_query_enabled, a table is read with its current columns after ALTER TABLE ... DROP COLUMN was executed outside of DuckDB: it only updates pg_attribute, the pg_class row of the table stays the same (issue #681)
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS stale_repro CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA stale_repro')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_repro.t (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO stale_repro.t VALUES (1, 2, 3)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_repro.other (i INTEGER)')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+# ---------------------------------------------------------------------------
+# The steps of the issue
+# ---------------------------------------------------------------------------
+query III
+SELECT * FROM s.stale_repro.t
+----
+1	2	3
+
+# updates the pg_class row of the table (relnatts)
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t ADD COLUMN d INTEGER')
+
+query IIII
+SELECT * FROM s.stale_repro.t
+----
+1	2	3	NULL
+
+# does not update it
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN b')
+
+query III
+SELECT * FROM s.stale_repro.t
+----
+1	3	NULL
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'stale_repro' AND table_name = 't' ORDER BY column_index
+----
+a
+c
+d
+
+# ---------------------------------------------------------------------------
+# The other ways of reading (and writing) the table
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t ADD COLUMN e INTEGER, ADD COLUMN f INTEGER, ADD COLUMN g INTEGER, ADD COLUMN h INTEGER, ADD COLUMN k INTEGER')
+
+statement ok
+PREPARE read_t AS SELECT * FROM s.stale_repro.t
+
+query IIIIIIII
+EXECUTE read_t
+----
+1	3	NULL	NULL	NULL	NULL	NULL	NULL
+
+# a scan that is not pushed down as a whole
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN d')
+
+query IIIIIIII
+SELECT * FROM s.stale_repro.t, range(1)
+----
+1	3	NULL	NULL	NULL	NULL	NULL	0
+
+# a join of attached tables
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN e')
+
+query IIIIIII
+SELECT t.*, o.i FROM s.stale_repro.t t LEFT JOIN s.stale_repro.other o ON (t.a = o.i)
+----
+1	3	NULL	NULL	NULL	NULL	NULL
+
+# a prepared statement
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN f')
+
+query IIIII
+EXECUTE read_t
+----
+1	3	NULL	NULL	NULL
+
+# an insert
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN g')
+
+statement ok
+INSERT INTO s.stale_repro.t VALUES (10, 30, 40, 50)
+
+# an update and a delete
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN h')
+
+statement ok
+UPDATE s.stale_repro.t SET k = 51 WHERE a = 10
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN k')
+
+statement ok
+DELETE FROM s.stale_repro.t WHERE c = 30
+
+query II
+SELECT * FROM s.stale_repro.t
+----
+1	3
+
+# ---------------------------------------------------------------------------
+# In a transaction that has taken its Postgres snapshot before the column is dropped
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t ADD COLUMN x INTEGER, ADD COLUMN y INTEGER')
+
+query IIII
+SELECT * FROM s.stale_repro.t
+----
+1	3	NULL	NULL
+
+statement ok
+BEGIN
+
+# the first query of the transaction in Postgres (a table that the transaction has read cannot be altered)
+query I
+SELECT count(*) FROM s.stale_repro.other
+----
+0
+
+# another connection: the statement is committed right away
+statement ok con2
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN x')
+
+query III
+SELECT * FROM s.stale_repro.t
+----
+1	3	NULL
+
+query IIII
+SELECT * FROM s.stale_repro.t, range(1)
+----
+1	3	NULL	0
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM s.stale_repro.t
+----
+1	3	NULL
+
+# the same when the tables of the schema are loaded for the first time by the transaction
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+# the first query of the transaction in Postgres: it reads another schema
+statement ok
+SELECT count(*) FROM s.public.pg_numtypes
+
+statement ok con2
+CALL postgres_execute('ext', 'ALTER TABLE stale_repro.t DROP COLUMN y')
+
+query II
+SELECT * FROM s.stale_repro.t
+----
+1	3
+
+statement ok
+COMMIT
+
+statement ok
+USE memory
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA stale_repro CASCADE')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

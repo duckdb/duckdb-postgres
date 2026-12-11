@@ -1,0 +1,341 @@
+# name: test/sql/storage/catalog_cache_external_column_changes.test
+# description: Changes of a table that are made outside of DuckDB and do not update its pg_class row (DROP COLUMN, RENAME COLUMN, ...) are detected by the staleness check
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_column_changes')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_column_changes_new')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Ext_Column_Changes_Mixed"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_column_changes_base CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_column_changes_part')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_column_changes (a INTEGER, b INTEGER, c INTEGER, n NUMERIC(10,2))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_column_changes VALUES (1, 2, 3, 4.5)')
+
+query IIII
+SELECT * FROM s.ext_column_changes
+----
+1	2	3	4.50
+
+# ADD COLUMN updates pg_class (relnatts)
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ADD COLUMN d INTEGER')
+
+query IIIII
+SELECT * FROM s.ext_column_changes
+----
+1	2	3	4.50	NULL
+
+# DROP COLUMN only updates pg_attribute
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes DROP COLUMN b')
+
+query IIII
+SELECT * FROM s.ext_column_changes
+----
+1	3	4.50	NULL
+
+# so does RENAME COLUMN
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes RENAME COLUMN c TO c2')
+
+query I
+SELECT c2 FROM s.ext_column_changes
+----
+3
+
+# a scan that is not pushed down as a whole
+query II
+SELECT a, c2 FROM s.ext_column_changes, range(1)
+----
+1	3
+
+# a type change that does not rewrite the table
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ALTER COLUMN n TYPE NUMERIC(12,2)')
+
+query I
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'ext_column_changes' AND column_name = 'n'
+----
+DECIMAL(12,2)
+
+# writes use the columns as well
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes DROP COLUMN n')
+
+statement ok
+INSERT INTO s.ext_column_changes VALUES (10, 30, 40)
+
+query III
+SELECT * FROM s.ext_column_changes ORDER BY a
+----
+1	3	NULL
+10	30	40
+
+# constraints
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ALTER COLUMN c2 SET NOT NULL')
+
+query II
+SELECT constraint_type, constraint_column_names FROM duckdb_constraints() WHERE database_name = 's' AND table_name = 'ext_column_changes' ORDER BY ALL
+----
+NOT NULL	[c2]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ADD PRIMARY KEY (a)')
+
+query II
+SELECT constraint_type, constraint_column_names FROM duckdb_constraints() WHERE database_name = 's' AND table_name = 'ext_column_changes' ORDER BY ALL
+----
+NOT NULL	[a]
+NOT NULL	[c2]
+PRIMARY KEY	[a]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes DROP CONSTRAINT ext_column_changes_pkey')
+
+query I
+SELECT count(*) FROM duckdb_constraints() WHERE database_name = 's' AND table_name = 'ext_column_changes' AND constraint_type = 'PRIMARY KEY'
+----
+0
+
+# comments
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_column_changes IS ''table comment''')
+
+query I
+SELECT comment FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'ext_column_changes'
+----
+table comment
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON COLUMN ext_column_changes.a IS ''column comment''')
+
+query I
+SELECT comment FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'ext_column_changes' AND column_name = 'a'
+----
+column comment
+
+# column defaults: a column that is not inserted gets the default of Postgres
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ALTER COLUMN d SET DEFAULT 5')
+
+statement ok
+INSERT INTO s.ext_column_changes (a, c2) VALUES (20, 21)
+
+query I
+SELECT d FROM s.ext_column_changes WHERE a = 20
+----
+5
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ALTER COLUMN d DROP DEFAULT')
+
+statement ok
+INSERT INTO s.ext_column_changes (a, c2) VALUES (30, 31)
+
+query I
+SELECT d FROM s.ext_column_changes WHERE a = 30
+----
+NULL
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes ALTER COLUMN c2 DROP NOT NULL')
+
+query II
+SELECT constraint_type, constraint_column_names FROM duckdb_constraints() WHERE database_name = 's' AND table_name = 'ext_column_changes' ORDER BY ALL
+----
+NOT NULL	[a]
+
+# a table that is looked up with another case than its name in Postgres has
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Ext_Column_Changes_Mixed" (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO "Ext_Column_Changes_Mixed" VALUES (1, 2)')
+
+query II
+SELECT * FROM s.ext_column_changes_mixed
+----
+1	2
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "Ext_Column_Changes_Mixed" DROP COLUMN b')
+
+query I
+SELECT * FROM s.ext_column_changes_mixed
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "Ext_Column_Changes_Mixed" RENAME COLUMN a TO a2')
+
+query I
+SELECT a2 FROM s."Ext_Column_Changes_Mixed"
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE "Ext_Column_Changes_Mixed"')
+
+# views and materialized views
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_column_changes_base (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_column_changes_base VALUES (1, 2, 3)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE VIEW ext_column_changes_view AS SELECT a, b FROM ext_column_changes_base')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE MATERIALIZED VIEW ext_column_changes_matview AS SELECT a AS x, b AS y FROM ext_column_changes_base')
+
+query II
+SELECT * FROM s.ext_column_changes_view
+----
+1	2
+
+query II
+SELECT * FROM s.ext_column_changes_matview
+----
+1	2
+
+statement ok
+CALL postgres_execute('ext', 'ALTER VIEW ext_column_changes_view RENAME COLUMN b TO b2')
+
+query II
+SELECT a, b2 FROM s.ext_column_changes_view
+----
+1	2
+
+statement ok
+CALL postgres_execute('ext', 'CREATE OR REPLACE VIEW ext_column_changes_view AS SELECT a, b AS b2, c FROM ext_column_changes_base')
+
+query III
+SELECT * FROM s.ext_column_changes_view
+----
+1	2	3
+
+statement ok
+CALL postgres_execute('ext', 'ALTER MATERIALIZED VIEW ext_column_changes_matview RENAME COLUMN y TO y2')
+
+query II
+SELECT x, y2 FROM s.ext_column_changes_matview
+----
+1	2
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_column_changes_base CASCADE')
+
+# a partitioned table and its partitions
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_column_changes_part (id INTEGER, v INTEGER, w INTEGER) PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_column_changes_part_1 PARTITION OF ext_column_changes_part FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_column_changes_part VALUES (1, 2, 3)')
+
+query III
+SELECT * FROM s.ext_column_changes_part
+----
+1	2	3
+
+query III
+SELECT * FROM s.ext_column_changes_part_1
+----
+1	2	3
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes_part DROP COLUMN v')
+
+query II
+SELECT * FROM s.ext_column_changes_part
+----
+1	3
+
+query II
+SELECT * FROM s.ext_column_changes_part_1
+----
+1	3
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_column_changes_part')
+
+# the same name, another table
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_column_changes')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_column_changes (x VARCHAR)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_column_changes VALUES (''other'')')
+
+query I
+SELECT * FROM s.ext_column_changes
+----
+other
+
+# a renamed table
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_column_changes RENAME TO ext_column_changes_new')
+
+statement error
+SELECT * FROM s.ext_column_changes
+----
+does not exist
+
+query I
+SELECT * FROM s.ext_column_changes_new
+----
+other
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'ext_column_changes%'
+----
+ext_column_changes_new
+
+# a dropped table
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_column_changes_new')
+
+statement error
+SELECT * FROM s.ext_column_changes_new
+----
+does not exist
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'ext_column_changes%'
+----
+0
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

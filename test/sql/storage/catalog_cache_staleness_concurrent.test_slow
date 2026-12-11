@@ -1,0 +1,91 @@
+# name: test/sql/storage/catalog_cache_staleness_concurrent.test_slow
+# description: Staleness checks, reloads of single tables and postgres_clear_cache() from concurrent connections, while the tables are changed outside of DuckDB
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS stale_stress_a')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS stale_stress_b')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_stress_a (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_stress_b (i INTEGER)')
+
+statement ok
+INSERT INTO s.public.stale_stress_a VALUES (1)
+
+# the statements can fail (e.g. a column is dropped while it is read), they must not crash or hang
+concurrentloop i 0 8
+
+loop j 0 12
+
+statement maybe
+SELECT * FROM s.public.stale_stress_a;
+----
+
+statement maybe
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's';
+----
+
+statement maybe
+CALL postgres_execute('ext', 'ALTER TABLE stale_stress_b ADD COLUMN c{i}_{j} INTEGER');
+----
+
+statement maybe
+SELECT * FROM s.public.stale_stress_b, range(1);
+----
+
+statement maybe
+SELECT count(*) FROM s.public.stale_stress_a JOIN s.public.stale_stress_b USING (i);
+----
+
+statement maybe
+CALL postgres_execute('ext', 'ALTER TABLE stale_stress_b DROP COLUMN c{i}_{j}');
+----
+
+statement maybe
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'stale_stress_b';
+----
+
+statement maybe
+CALL postgres_clear_cache();
+----
+
+endloop
+
+endloop
+
+query I
+SELECT * FROM s.public.stale_stress_a
+----
+1
+
+query I
+SELECT * FROM s.public.stale_stress_b
+----
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE stale_stress_a')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE stale_stress_b')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

@@ -18,6 +18,7 @@
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_connection_pool.hpp"
 #include "storage/postgres_optimizer.hpp"
+#include "storage/postgres_transaction.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -50,6 +51,40 @@ public:
 		// clear caches and rebind
 		PostgresClearCacheFunction::ClearPostgresCaches(context);
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
+	}
+	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		if (!error || !IsStaleCatalogError(*error)) {
+			return;
+		}
+		// Postgres does not know a table or a column that the statement has used: a table was changed there since
+		// it was cached. The tables that the statement has looked up are removed from the cache, so that the next
+		// statement loads them again. This must not fail: the statement reports its own error
+		try {
+			if (!context.transaction.HasActiveTransaction()) {
+				return;
+			}
+			for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
+				if (db->GetCatalog().GetCatalogType() != "postgres") {
+					continue;
+				}
+				auto transaction = Transaction::TryGet(context, *db);
+				if (transaction) {
+					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
+				}
+			}
+		} catch (...) { // NOLINT
+		}
+	}
+
+private:
+	static bool IsStaleCatalogError(ErrorData &error) {
+		auto &extra_info = error.ExtraInfo();
+		auto entry = extra_info.find("sqlstate");
+		if (entry == extra_info.end()) {
+			return false;
+		}
+		// undefined_column, undefined_table
+		return entry->second == "42703" || entry->second == "42P01";
 	}
 };
 
@@ -226,14 +261,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(
 	    "pg_staleness_query_enabled",
 	    "Whether or not the table catalog cache checks Postgres for external DDL changes before serving a "
-	    "cache hit. Defaults to the opposite of pg_use_information_schema_introspection when not explicitly set "
+	    "cache hit, once per statement. Defaults to the opposite of pg_use_information_schema_introspection when "
+	    "not explicitly set "
 	    "(off for pg protocol compatible databases that may not support the underlying query, on for Postgres).",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false), PostgresClearCacheFunction::ClearCacheOnSetting, SetScope::GLOBAL);
 	config.AddExtensionOption(
 	    "pg_staleness_query",
 	    "Custom query used in place of the default table staleness query when pg_staleness_query_enabled "
 	    "resolves to true. Must contain a ${SCHEMA} placeholder and return at least 3 columns "
-	    "(identity, name, revision marker). Empty (default) uses the built-in pg_class/xmin query.",
+	    "(identity, name, revision marker). All the tables of a schema are loaded again when the result of the "
+	    "query changes. Empty (default) uses the built-in query, that checks (and loads again) only the tables "
+	    "that a statement uses.",
 	    LogicalType::VARCHAR, Value(), PostgresClearCacheFunction::ClearCacheOnSetting, SetScope::GLOBAL);
 	config.AddExtensionOption("pg_statement_timeout_millis",
 	                          "Postgres statement timeout in milliseconds to set on scan connections",

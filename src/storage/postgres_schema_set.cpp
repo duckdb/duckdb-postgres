@@ -136,14 +136,27 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	string composite_types_query = PostgresTypeSet::GetInitializeCompositesQuery(schemas_to_load);
 	string index_query = PostgresIndexSet::GetInitializeQuery(schemas_to_load);
 
-	auto full_query = schema_query + tables_query + enum_types_query + composite_types_query + index_query;
+	// when the tables are checked for changes that are made in Postgres: the snapshot at which they are read here.
+	// Each schema turns its tables into catalog entries later, when it is used the first time
+	string snapshot_query = PostgresTableSet::GetSnapshotQuery(context, pg_version);
+
+	auto full_query =
+	    snapshot_query + schema_query + tables_query + enum_types_query + composite_types_query + index_query;
 
 	auto results = transaction.ExecuteQueries(context, full_query);
+	string snapshot;
+	if (!snapshot_query.empty()) {
+		snapshot = results[0]->GetString(0, 0);
+		results.erase(results.begin());
+	}
 	auto result = std::move(results[0]);
 	results.erase(results.begin());
 	auto rows = result->Count();
 
 	auto tables = SliceResult(*result, std::move(results[0]));
+	for (auto &slice : tables) {
+		slice->snapshot = snapshot;
+	}
 	auto enums = SliceResult(*result, std::move(results[1]));
 	auto composite_types = SliceResult(*result, std::move(results[2]));
 	auto indexes = SliceResult(*result, std::move(results[3]));
