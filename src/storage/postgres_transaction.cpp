@@ -43,7 +43,19 @@ void PostgresTransaction::Commit() {
 void PostgresTransaction::Rollback() {
 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
-		GetConnectionRaw().Execute(GetContext(), "ROLLBACK");
+		auto client_context = GetContext();
+		try {
+			GetConnectionRaw().Execute(client_context, "ROLLBACK");
+		} catch (...) {
+			// The client context is gone when its destructor rolls back the open transaction: ROLLBACK fails
+			// there when the server has closed the session (pg_terminate_backend, failover, a session timeout),
+			// and an exception that leaves the destructor terminates the process. The server has rolled back
+			// the transaction of a closed session already, and the pool checks the connection (and reconnects
+			// or discards it) when it is returned.
+			if (client_context) {
+				throw;
+			}
+		}
 	}
 	lock_guard<mutex> l(pending_signatures_lock);
 	pending_signatures.clear();
