@@ -1,0 +1,551 @@
+# name: test/sql/partition/partition_inheritance.test
+# description: Tables partitioned with inheritance (INHERITS): scans of the parent return the rows of its children, inserts, statements that are run by Postgres, statements with a child as the target
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# t_inh has rows of its own (id 1 - 600) and 3 children, one of them has an additional column
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_inherit CASCADE;
+CREATE SCHEMA pt_inherit;
+CREATE TABLE pt_inherit.t_plain (id INT, grp INT, val TEXT, amount NUMERIC(10,2));
+INSERT INTO pt_inherit.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 3000) i;
+CREATE TABLE pt_inherit.t_inh (id INT, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_inherit.t_inh_1 (CHECK (id > 600 AND id <= 1500)) INHERITS (pt_inherit.t_inh);
+CREATE TABLE pt_inherit.t_inh_2 (CHECK (id > 1500 AND id <= 2400)) INHERITS (pt_inherit.t_inh);
+CREATE TABLE pt_inherit.t_inh_extra (extra TEXT DEFAULT 'x') INHERITS (pt_inherit.t_inh);
+INSERT INTO pt_inherit.t_inh SELECT * FROM pt_inherit.t_plain WHERE id <= 600;
+INSERT INTO pt_inherit.t_inh_1 SELECT * FROM pt_inherit.t_plain WHERE id > 600 AND id <= 1500;
+INSERT INTO pt_inherit.t_inh_2 SELECT * FROM pt_inherit.t_plain WHERE id > 1500 AND id <= 2400;
+INSERT INTO pt_inherit.t_inh_extra SELECT * FROM pt_inherit.t_plain WHERE id > 2400;
+ANALYZE pt_inherit.t_plain;
+ANALYZE pt_inherit.t_inh;
+ANALYZE pt_inherit.t_inh_1;
+ANALYZE pt_inherit.t_inh_2;
+ANALYZE pt_inherit.t_inh_extra;
+$$, prepare = false)
+
+statement ok
+CREATE TABLE loc AS SELECT i * 100 AS id FROM range(1, 31) t(i)
+
+statement ok
+SET pg_pages_per_task = 1
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+foreach attach_options READ_ONLY READ_WRITE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, {attach_options})
+
+foreach tbl t_plain t_inh
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_inherit.{tbl}
+----
+3000	4501500	6000	6752250.00
+
+query IIIT
+SELECT * FROM s.pt_inherit.{tbl} WHERE id IN (1, 600, 601, 1500, 1501, 2400, 2401, 3000) ORDER BY id
+----
+1	1	val_1	1.50
+600	0	val_600	900.00
+601	1	val_601	901.50
+1500	0	val_1500	2250.00
+1501	1	val_1501	2251.50
+2400	0	val_2400	3600.00
+2401	1	val_2401	3601.50
+3000	0	val_3000	4500.00
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.{tbl} WHERE id > 590 AND id <= 1510
+----
+920	966460
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.{tbl} WHERE val LIKE 'val_29%' AND grp <> 0
+----
+89	238389
+
+query III
+SELECT grp, count(*), sum(id) FROM s.pt_inherit.{tbl} GROUP BY grp ORDER BY grp
+----
+0	600	901500
+1	600	899100
+2	600	899700
+3	600	900300
+4	600	900900
+
+query IT
+SELECT id, val FROM s.pt_inherit.{tbl} ORDER BY id DESC LIMIT 3 OFFSET 598
+----
+2402	val_2402
+2401	val_2401
+2400	val_2400
+
+query I
+SELECT count(*) FROM (SELECT id FROM s.pt_inherit.{tbl} LIMIT 700)
+----
+700
+
+query II
+SELECT count(*), sum(t.id) FROM s.pt_inherit.{tbl} t JOIN loc ON t.id = loc.id
+----
+30	46500
+
+query II
+SELECT count(*), sum(a.id) FROM s.pt_inherit.{tbl} a JOIN s.pt_inherit.t_plain b ON a.id = b.id + 1 WHERE b.grp = 0
+----
+599	899099
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_inherit.{tbl} EXCEPT SELECT * FROM s.pt_inherit.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_inherit.t_plain EXCEPT SELECT * FROM s.pt_inherit.{tbl})
+----
+0
+
+endloop
+
+# the children
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_inherit.t_inh_1
+----
+900	601	1500
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_inherit.t_inh_2
+----
+900	1501	2400
+
+query IIIT
+SELECT count(*), min(id), max(id), min(extra) FROM s.pt_inherit.t_inh_extra
+----
+600	2401	3000	x
+
+# the rows of the parent only
+query III
+SELECT * FROM postgres_query('s', 'SELECT count(*), min(id), max(id) FROM ONLY pt_inherit.t_inh')
+----
+600	1	600
+
+statement ok
+DETACH s
+
+endloop
+
+endloop
+
+# the queries of a scan: the ctid ranges are applied to the parent and to its children
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, READ_ONLY)
+
+statement ok
+SET threads = 4
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.t_inh
+----
+3000	4501500
+
+query I
+SELECT count(*) > 1 FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%"pt_inherit"."t_inh"%' AND query LIKE '%ctid BETWEEN%'
+----
+true
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+DETACH s
+
+# the catalog
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_inherit' ORDER BY table_name
+----
+t_inh
+t_inh_1
+t_inh_2
+t_inh_extra
+t_plain
+
+query TT
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_inherit' AND table_name = 't_inh_extra' ORDER BY column_index
+----
+id	INTEGER
+grp	INTEGER
+val	VARCHAR
+amount	DECIMAL(10,2)
+extra	VARCHAR
+
+query TT
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_inherit' AND table_name = 't_inh' ORDER BY column_index
+----
+id	INTEGER
+grp	INTEGER
+val	VARCHAR
+amount	DECIMAL(10,2)
+
+statement ok
+DETACH s
+
+# inserts: the rows are stored in the table that is the target
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_inh
+
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_inherit.{tbl} VALUES (700, 0, 'new', 1), (5000, 1, 'new', 2), (NULL, NULL, NULL, NULL)
+----
+3
+
+query I
+INSERT INTO s.pt_inherit.{tbl} SELECT id + 10000, grp, 'copy', amount FROM s.pt_inherit.{tbl} WHERE id % 100 = 0
+----
+32
+
+query I
+INSERT INTO s.pt_inherit.{tbl} SELECT i, 9, 'range', 0 FROM range(20000, 22000) t(i)
+----
+2000
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_inherit.{tbl}
+----
+5035	46878400	24002	6822006.00
+
+query TII
+SELECT val, count(*), sum(id) FROM s.pt_inherit.{tbl} WHERE val IN ('new', 'copy', 'range') GROUP BY val ORDER BY val
+----
+copy	32	372200
+new	2	5700
+range	2000	41999000
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.{tbl}
+----
+3000	4501500
+
+endloop
+
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_inherit.t_inh VALUES (700, 0, 'new', 1), (5000, 1, 'new', 2)
+----
+2
+
+query TI
+SELECT * FROM postgres_query('s', 'SELECT tableoid::regclass::text, id FROM pt_inherit.t_inh WHERE val = ''new'' ORDER BY id')
+----
+pt_inherit.t_inh	700
+pt_inherit.t_inh	5000
+
+# a child
+query I
+INSERT INTO s.pt_inherit.t_inh_1 VALUES (800, 0, 'child', 1)
+----
+1
+
+query I
+INSERT INTO s.pt_inherit.t_inh_extra VALUES (2500, 0, 'child', 1, 'extra value')
+----
+1
+
+query I
+INSERT INTO s.pt_inherit.t_inh_extra (id, val) VALUES (2501, 'child')
+----
+1
+
+query ITT
+SELECT id, val, extra FROM s.pt_inherit.t_inh_extra WHERE val = 'child' ORDER BY id
+----
+2500	child	extra value
+2501	child	x
+
+query IT
+SELECT id, val FROM s.pt_inherit.t_inh WHERE val IN ('new', 'child') ORDER BY id
+----
+700	new
+800	child
+2500	child
+2501	child
+5000	new
+
+# the CHECK constraint of a child
+statement error
+INSERT INTO s.pt_inherit.t_inh_1 VALUES (5, 0, 'child', 1)
+----
+violates check constraint
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.t_inh
+----
+3000	4501500
+
+statement ok
+DETACH s
+
+endloop
+
+# statements that are run by Postgres
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_inh
+
+query II
+EXPLAIN DELETE FROM s.pt_inherit.{tbl} WHERE id = 5
+----
+physical_plan	<REGEX>:.*Postgres Query.*
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_inherit.{tbl} WHERE id IN (5, 605, 1505, 2405)
+----
+4
+
+query I
+DELETE FROM s.pt_inherit.{tbl} WHERE id % 10 = 7 AND val LIKE 'val_1%'
+----
+111
+
+query I
+UPDATE s.pt_inherit.{tbl} SET val = 'updated', amount = amount + 1 WHERE id IN (6, 606, 1506, 2406)
+----
+4
+
+query I
+UPDATE s.pt_inherit.{tbl} SET grp = grp + 10 WHERE id BETWEEN 590 AND 610
+----
+20
+
+query IT
+UPDATE s.pt_inherit.{tbl} SET val = 'returned' WHERE id IN (1, 3000) RETURNING id, val
+----
+1	returned
+3000	returned
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_inherit.{tbl}
+----
+2885	4345243	5978	6517868.50
+
+query IT
+SELECT id, val FROM s.pt_inherit.{tbl} WHERE val IN ('updated', 'returned') ORDER BY id
+----
+1	returned
+6	updated
+606	updated
+1506	updated
+2406	updated
+3000	returned
+
+query I
+SELECT count(*) FROM s.pt_inherit.{tbl} WHERE id IN (5, 605, 1505, 2405, 17, 1007, 1017)
+----
+0
+
+statement ok
+ROLLBACK
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_inherit.{tbl}
+----
+3000	4501500	6000	6752250.00
+
+endloop
+
+statement ok
+DETACH s
+
+# statements with a child as the target (the child does not have children)
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_inherit.t_inh_1 WHERE id IN (605, 1500)
+----
+2
+
+query I
+DELETE FROM s.pt_inherit.t_inh_extra AS t USING loc WHERE t.id = loc.id
+----
+6
+
+query I
+UPDATE s.pt_inherit.t_inh_2 SET val = 'updated' WHERE id = 1506
+----
+1
+
+query I
+UPDATE s.pt_inherit.t_inh_2 AS t SET val = 'from loc' FROM loc WHERE t.id = loc.id
+----
+9
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.t_inh
+----
+2992	4482895
+
+query TI
+SELECT val, count(*) FROM s.pt_inherit.t_inh WHERE val IN ('updated', 'from loc') GROUP BY val ORDER BY val
+----
+from loc	9
+updated	1
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.t_inh_extra
+----
+594	1603800
+
+statement ok
+ROLLBACK
+
+statement ok
+DETACH s
+
+endloop
+
+# DDL
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a column is added to the children of the table
+statement ok
+ALTER TABLE s.pt_inherit.t_inh ADD COLUMN flag BOOLEAN DEFAULT true
+
+query II
+SELECT count(*), count(*) FILTER (WHERE flag) FROM s.pt_inherit.t_inh
+----
+3000	3000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE flag) FROM s.pt_inherit.t_inh_1
+----
+900	900
+
+query T
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_inherit' AND table_name = 't_inh_extra' ORDER BY column_index
+----
+id
+grp
+val
+amount
+extra
+flag
+
+# an inherited column is not dropped from a child
+statement error
+ALTER TABLE s.pt_inherit.t_inh_1 DROP COLUMN flag
+----
+cannot drop inherited column
+
+statement ok
+ALTER TABLE s.pt_inherit.t_inh DROP COLUMN flag
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_inherit' AND column_name = 'flag'
+----
+0
+
+statement ok
+CREATE INDEX t_inh_id_idx ON s.pt_inherit.t_inh (id)
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.t_inh WHERE id BETWEEN 600 AND 601
+----
+2	1201
+
+# a table with children is not dropped
+statement error
+DROP TABLE s.pt_inherit.t_inh
+----
+depend
+
+query I
+SELECT count(*) FROM s.pt_inherit.t_inh
+----
+3000
+
+statement ok
+DROP TABLE s.pt_inherit.t_inh_2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit.t_inh
+----
+2100	2746050
+
+statement ok
+DROP TABLE s.pt_inherit.t_inh CASCADE
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_inherit' ORDER BY table_name
+----
+t_plain
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_inherit CASCADE')

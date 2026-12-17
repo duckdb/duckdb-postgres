@@ -131,6 +131,9 @@ PostgresReadResult PostgresBinaryReader::ReadPlain(DataChunk &output) {
 					ctid_type.info = PostgresTypeAnnotation::CTID;
 					parser.ParseValue(LogicalType::BIGINT, ctid_type, NumericCast<int32_t>(val.GetSize()), out_vec,
 					                  output_offset);
+				} else if (col_idx == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
+					parser.ParseValue(LogicalType::BIGINT, PostgresType(), NumericCast<int32_t>(val.GetSize()), out_vec,
+					                  output_offset);
 				} else {
 					parser.ParseValue(bind_data.types[col_idx], bind_data.postgres_types[col_idx],
 					                  NumericCast<int32_t>(val.GetSize()), out_vec, output_offset);

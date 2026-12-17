@@ -1,0 +1,181 @@
+# name: test/sql/partition/partition_concurrent.test
+# description: Concurrent inserts, scans, updates (with rows that move to other partitions) and deletes of partitioned tables
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS pt_concurrent CASCADE;
+CREATE SCHEMA pt_concurrent;
+CREATE TABLE pt_concurrent.t_plain (id INT, thread INT, val TEXT);
+CREATE TABLE pt_concurrent.t_hash (id INT, thread INT, val TEXT) PARTITION BY HASH (id);
+CREATE TABLE pt_concurrent.t_hash_0 PARTITION OF pt_concurrent.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE pt_concurrent.t_hash_1 PARTITION OF pt_concurrent.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE pt_concurrent.t_hash_2 PARTITION OF pt_concurrent.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE pt_concurrent.t_hash_3 PARTITION OF pt_concurrent.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+CREATE TABLE pt_concurrent.t_range (id INT, thread INT, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE pt_concurrent.t_range_1 PARTITION OF pt_concurrent.t_range FOR VALUES FROM (0) TO (250);
+CREATE TABLE pt_concurrent.t_range_2 PARTITION OF pt_concurrent.t_range FOR VALUES FROM (250) TO (500);
+CREATE TABLE pt_concurrent.t_range_3 PARTITION OF pt_concurrent.t_range FOR VALUES FROM (500) TO (750);
+CREATE TABLE pt_concurrent.t_range_def PARTITION OF pt_concurrent.t_range DEFAULT;
+CREATE TABLE pt_concurrent.t_list (id INT, thread INT, val TEXT) PARTITION BY LIST (thread);
+CREATE TABLE pt_concurrent.t_list_0 PARTITION OF pt_concurrent.t_list FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_concurrent.t_list_1 PARTITION OF pt_concurrent.t_list FOR VALUES IN (3, 4, 5, 6);
+CREATE TABLE pt_concurrent.t_list_def PARTITION OF pt_concurrent.t_list DEFAULT;
+$$, prepare = false)
+
+statement ok
+SET threads = 4
+
+foreach tbl t_plain t_hash t_range t_list
+
+# inserts of single rows: thread i inserts the ids i * 100 ... i * 100 + 9
+concurrentloop i 0 10
+
+loop k 0 10
+
+statement ok
+INSERT INTO s.pt_concurrent.{tbl} VALUES ({i} * 100 + {k}, {i}, 'value')
+
+endloop
+
+endloop
+
+query III
+SELECT count(*), sum(id), count(DISTINCT id) FROM s.pt_concurrent.{tbl}
+----
+100	45450	100
+
+# inserts of more rows and scans at the same time
+concurrentloop i 0 10
+
+query I
+INSERT INTO s.pt_concurrent.{tbl} SELECT {i} * 100 + 10 + j, {i}, 'range' FROM range(90) t(j)
+----
+90
+
+query I
+SELECT count(*) FROM s.pt_concurrent.{tbl} WHERE thread = {i}
+----
+100
+
+query I
+SELECT count(*) >= 190 FROM s.pt_concurrent.{tbl}
+----
+true
+
+endloop
+
+query III
+SELECT count(*), sum(id), count(DISTINCT id) FROM s.pt_concurrent.{tbl}
+----
+1000	499500	1000
+
+# concurrent scans
+concurrentloop i 0 10
+
+query II
+SELECT count(*), sum(id) FROM s.pt_concurrent.{tbl}
+----
+1000	499500
+
+query II
+SELECT count(*), sum(id - {i} * 100) FROM s.pt_concurrent.{tbl} WHERE id >= {i} * 100 AND id < {i} * 100 + 100 AND id % 2 = 0
+----
+50	2450
+
+query I
+SELECT count(*) FROM s.pt_concurrent.{tbl} a JOIN s.pt_concurrent.{tbl} b ON a.id = b.id WHERE a.thread = {i}
+----
+100
+
+endloop
+
+# updates of different rows
+concurrentloop i 0 10
+
+query I
+UPDATE s.pt_concurrent.{tbl} SET val = 'updated by ' || thread WHERE thread = {i}
+----
+100
+
+endloop
+
+query II
+SELECT count(*), count(DISTINCT val) FROM s.pt_concurrent.{tbl} WHERE val = 'updated by ' || thread
+----
+1000	10
+
+# the updated rows move to other partitions
+concurrentloop i 0 10
+
+query I
+UPDATE s.pt_concurrent.{tbl} SET id = id + 1000, thread = 9 - thread WHERE thread = {i} AND val = 'updated by {i}'
+----
+100
+
+endloop
+
+query IIII
+SELECT count(*), sum(id), count(DISTINCT id), sum(thread) FROM s.pt_concurrent.{tbl}
+----
+1000	1499500	1000	4500
+
+query I
+SELECT count(*) FROM s.pt_concurrent.{tbl} WHERE val = 'updated by ' || (9 - thread) AND id // 100 = 10 + 9 - thread
+----
+1000
+
+# deletes and inserts
+concurrentloop i 0 10
+
+query I
+DELETE FROM s.pt_concurrent.{tbl} WHERE thread = {i} AND id % 2 = 0
+----
+50
+
+query I
+INSERT INTO s.pt_concurrent.{tbl} VALUES ({i}, {i}, 'last')
+----
+1
+
+endloop
+
+query IIII
+SELECT count(*), sum(id), count(DISTINCT id), sum(thread) FROM s.pt_concurrent.{tbl}
+----
+510	750045	510	2295
+
+endloop
+
+# the rows of the partitions
+query II
+SELECT count(*), sum(id) FROM s.pt_concurrent.t_range_1
+----
+10	45
+
+query II
+SELECT count(*), sum(id) FROM s.pt_concurrent.t_range_def
+----
+500	750000
+
+query III
+SELECT count(*), min(thread), max(thread) FROM s.pt_concurrent.t_list_1
+----
+204	3	6
+
+query II
+SELECT count(*), sum(id) FROM (
+	SELECT * FROM s.pt_concurrent.t_hash_0 UNION ALL SELECT * FROM s.pt_concurrent.t_hash_1 UNION ALL
+	SELECT * FROM s.pt_concurrent.t_hash_2 UNION ALL SELECT * FROM s.pt_concurrent.t_hash_3)
+----
+510	750045
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA pt_concurrent CASCADE')

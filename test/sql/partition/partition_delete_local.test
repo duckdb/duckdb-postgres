@@ -1,0 +1,264 @@
+# name: test/sql/partition/partition_delete_local.test
+# description: DELETE statements that are not executed in Postgres as a whole (they use DuckDB tables, or the remote pushdown is disabled) delete the same rows of a partitioned table as of a plain table
+# group: [partition]
+
+# Such a DELETE scans the table for the row ids of the rows to delete (tableoid and ctid) and then runs
+# "DELETE FROM tbl WHERE tableoid = ... AND ctid IN (...)" for each partition that has such rows. The ctid of a row
+# is only unique within its partition.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (10), (110)) t(id)
+
+# with the remote pushdown (the default) the statements that only use Postgres tables are executed in Postgres
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_delete_local CASCADE;
+CREATE SCHEMA pt_delete_local;
+CREATE TABLE pt_delete_local.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_delete_local.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_delete_local.t_range_1 PARTITION OF pt_delete_local.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_delete_local.t_range_2 PARTITION OF pt_delete_local.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_delete_local.t_range_3 PARTITION OF pt_delete_local.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_delete_local.t_range_def PARTITION OF pt_delete_local.t_range DEFAULT;
+CREATE TABLE pt_delete_local.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_delete_local.t_list_01 PARTITION OF pt_delete_local.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_delete_local.t_list_2 PARTITION OF pt_delete_local.t_list FOR VALUES IN (2);
+CREATE TABLE pt_delete_local.t_list_def PARTITION OF pt_delete_local.t_list DEFAULT;
+CREATE TABLE pt_delete_local.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_delete_local.t_hash_0 PARTITION OF pt_delete_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_delete_local.t_hash_1 PARTITION OF pt_delete_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_delete_local.t_hash_2 PARTITION OF pt_delete_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_delete_local.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_delete_local.t_multi_lo PARTITION OF pt_delete_local.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_delete_local.t_multi_lo_012 PARTITION OF pt_delete_local.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_delete_local.t_multi_lo_rest PARTITION OF pt_delete_local.t_multi_lo DEFAULT;
+CREATE TABLE pt_delete_local.t_multi_hi PARTITION OF pt_delete_local.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_delete_local.t_multi_hi_0 PARTITION OF pt_delete_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_delete_local.t_multi_hi_1 PARTITION OF pt_delete_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_delete_local.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_delete_local.t_range SELECT * FROM pt_delete_local.t_plain;
+INSERT INTO pt_delete_local.t_list SELECT * FROM pt_delete_local.t_plain;
+INSERT INTO pt_delete_local.t_hash SELECT * FROM pt_delete_local.t_plain;
+INSERT INTO pt_delete_local.t_multi SELECT * FROM pt_delete_local.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+300	45150
+
+# executed in Postgres with the remote pushdown
+query I
+DELETE FROM s.pt_delete_local.{tbl} WHERE id = 5
+----
+1
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+299	45145
+
+# a join with a DuckDB table: the rows are deleted by row id
+query II
+EXPLAIN DELETE FROM s.pt_delete_local.{tbl} AS t USING loc WHERE t.id = loc.id
+----
+physical_plan	<REGEX>:.*Pg Delete.*
+
+query I
+DELETE FROM s.pt_delete_local.{tbl} AS t USING loc WHERE t.id = loc.id
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+297	45025
+
+query I
+SELECT id FROM s.pt_delete_local.{tbl} WHERE id % 100 IN (5, 10) ORDER BY id
+----
+105
+205
+210
+
+# a subquery on a DuckDB table
+query I
+DELETE FROM s.pt_delete_local.{tbl} WHERE id IN (SELECT id + 10 FROM loc)
+----
+2
+
+query I
+DELETE FROM s.pt_delete_local.{tbl} WHERE id IN (SELECT i FROM range(201, 211) t(i))
+----
+10
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+285	42830
+
+# a transaction that is rolled back
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_delete_local.{tbl} AS t USING loc WHERE t.id = loc.id + 20
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+283	42670
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+285	42830
+
+query I
+DELETE FROM s.pt_delete_local.{tbl} WHERE id > 290 AND grp IN (SELECT 1 UNION ALL SELECT 3)
+----
+4
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.{tbl}
+----
+281	41652
+
+query I
+SELECT id FROM s.pt_delete_local.{tbl} WHERE id % 100 IN (5, 10, 20, 30) OR id > 289 ORDER BY id
+----
+30
+105
+130
+220
+230
+290
+292
+294
+295
+297
+299
+300
+
+# many rows: the ctid list is sent in several statements
+query I
+DELETE FROM s.pt_delete_local.{tbl} WHERE id IN (SELECT i FROM range(1, 1000) t(i) WHERE i % 2 = 0)
+----
+139
+
+query III
+SELECT count(*), sum(id), count(*) FILTER (WHERE id % 2 = 0) FROM s.pt_delete_local.{tbl}
+----
+142	20886	0
+
+# the rest of the rows
+query I
+DELETE FROM s.pt_delete_local.{tbl} WHERE id IN (SELECT i FROM range(1, 1000) t(i))
+----
+142
+
+query I
+SELECT count(*) FROM s.pt_delete_local.{tbl}
+----
+0
+
+query I
+DELETE FROM s.pt_delete_local.{tbl}
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+# rows of a partition that is partitioned itself, the remote pushdown is disabled
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_delete_local CASCADE;
+CREATE SCHEMA pt_delete_local;
+CREATE TABLE pt_delete_local.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_delete_local.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_delete_local.t_range_1 PARTITION OF pt_delete_local.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_delete_local.t_range_2 PARTITION OF pt_delete_local.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_delete_local.t_range_3 PARTITION OF pt_delete_local.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_delete_local.t_range_def PARTITION OF pt_delete_local.t_range DEFAULT;
+CREATE TABLE pt_delete_local.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_delete_local.t_list_01 PARTITION OF pt_delete_local.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_delete_local.t_list_2 PARTITION OF pt_delete_local.t_list FOR VALUES IN (2);
+CREATE TABLE pt_delete_local.t_list_def PARTITION OF pt_delete_local.t_list DEFAULT;
+CREATE TABLE pt_delete_local.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_delete_local.t_hash_0 PARTITION OF pt_delete_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_delete_local.t_hash_1 PARTITION OF pt_delete_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_delete_local.t_hash_2 PARTITION OF pt_delete_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_delete_local.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_delete_local.t_multi_lo PARTITION OF pt_delete_local.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_delete_local.t_multi_lo_012 PARTITION OF pt_delete_local.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_delete_local.t_multi_lo_rest PARTITION OF pt_delete_local.t_multi_lo DEFAULT;
+CREATE TABLE pt_delete_local.t_multi_hi PARTITION OF pt_delete_local.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_delete_local.t_multi_hi_0 PARTITION OF pt_delete_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_delete_local.t_multi_hi_1 PARTITION OF pt_delete_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_delete_local.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_delete_local.t_range SELECT * FROM pt_delete_local.t_plain;
+INSERT INTO pt_delete_local.t_list SELECT * FROM pt_delete_local.t_plain;
+INSERT INTO pt_delete_local.t_hash SELECT * FROM pt_delete_local.t_plain;
+INSERT INTO pt_delete_local.t_multi SELECT * FROM pt_delete_local.t_plain;
+$$, prepare = false)
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+DELETE FROM s.pt_delete_local.t_multi_hi WHERE id = 155
+----
+1
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.t_multi_hi
+----
+149	33670
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.t_multi
+----
+299	44995
+
+query I
+DELETE FROM s.pt_delete_local.t_multi_lo AS t USING loc WHERE t.id = loc.id
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_delete_local.t_multi
+----
+297	44875
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_delete_local CASCADE')

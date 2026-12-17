@@ -54,6 +54,8 @@ struct PostgresTableInfo {
 	vector<string> postgres_type_names;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
+	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
+	bool has_children = false;
 	unordered_map<int64_t, idx_t> attnum_to_logical;
 };
 
@@ -70,6 +72,17 @@ public:
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
+
+	virtual_column_map_t GetVirtualColumns() const override;
+	//! The row id of a table is rowid (the ctid). The row id of a table with partitions or inheritance children is
+	//! (ctid, tableoid): rowid and the "tableoid" virtual column
+	vector<column_t> GetRowIdColumns() const override;
+	//! Whether the row id has the OID of the table that stores the row: the table has partitions or inheritance
+	//! children (not on Redshift)
+	bool HasTableOidRowId() const;
+	//! Fails the statement (and its transaction) when Postgres has changed more rows than the row ids that were
+	//! sent to it: a row id must not match more than one row
+	void VerifyAffectedRows(const char *operation, int64_t affected_rows, idx_t row_id_count) const;
 
 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
 	                           ClientContext &context) override;
@@ -98,6 +111,9 @@ public:
 	vector<PostgresColumnDefault> column_defaults;
 	//! The approximate number of pages a table consumes in Postgres
 	std::atomic<int64_t> approx_num_pages;
+	//! Whether the rows of the table can be stored in other tables: a partitioned table, or a table that has (or
+	//! had) inheritance children. A ctid does not identify a row of such a table
+	bool has_children = false;
 };
 
 } // namespace duckdb

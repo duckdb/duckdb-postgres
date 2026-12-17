@@ -1,0 +1,362 @@
+# name: test/sql/partition/partition_ddl_cache.test
+# description: The catalog of DuckDB follows the changes that a DDL statement on a partitioned table (or a table with inheritance children) makes to its partitions (DROP TABLE drops them and their indexes, CREATE INDEX and DROP INDEX create and drop their indexes)
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_ddl_cache CASCADE;
+CREATE SCHEMA pt_ddl_cache;
+CREATE TABLE pt_ddl_cache.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_ddl_cache.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_ddl_cache.t_range_1 PARTITION OF pt_ddl_cache.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_ddl_cache.t_range_2 PARTITION OF pt_ddl_cache.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_ddl_cache.t_range_3 PARTITION OF pt_ddl_cache.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_ddl_cache.t_range_def PARTITION OF pt_ddl_cache.t_range DEFAULT;
+CREATE TABLE pt_ddl_cache.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_ddl_cache.t_list_01 PARTITION OF pt_ddl_cache.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_ddl_cache.t_list_2 PARTITION OF pt_ddl_cache.t_list FOR VALUES IN (2);
+CREATE TABLE pt_ddl_cache.t_list_def PARTITION OF pt_ddl_cache.t_list DEFAULT;
+CREATE TABLE pt_ddl_cache.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_ddl_cache.t_hash_0 PARTITION OF pt_ddl_cache.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_ddl_cache.t_hash_1 PARTITION OF pt_ddl_cache.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_ddl_cache.t_hash_2 PARTITION OF pt_ddl_cache.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_ddl_cache.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_ddl_cache.t_multi_lo PARTITION OF pt_ddl_cache.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_ddl_cache.t_multi_lo_012 PARTITION OF pt_ddl_cache.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_ddl_cache.t_multi_lo_rest PARTITION OF pt_ddl_cache.t_multi_lo DEFAULT;
+CREATE TABLE pt_ddl_cache.t_multi_hi PARTITION OF pt_ddl_cache.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_ddl_cache.t_multi_hi_0 PARTITION OF pt_ddl_cache.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_ddl_cache.t_multi_hi_1 PARTITION OF pt_ddl_cache.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+CREATE TABLE pt_ddl_cache.t_inh (id INT NOT NULL, grp INT, val TEXT);
+CREATE TABLE pt_ddl_cache.t_inh_1 () INHERITS (pt_ddl_cache.t_inh);
+CREATE TABLE pt_ddl_cache.t_inh_2 (extra INT) INHERITS (pt_ddl_cache.t_inh);
+INSERT INTO pt_ddl_cache.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_ddl_cache.t_range SELECT * FROM pt_ddl_cache.t_plain;
+INSERT INTO pt_ddl_cache.t_list SELECT * FROM pt_ddl_cache.t_plain;
+INSERT INTO pt_ddl_cache.t_hash SELECT * FROM pt_ddl_cache.t_plain;
+INSERT INTO pt_ddl_cache.t_multi SELECT * FROM pt_ddl_cache.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+24
+
+# DROP TABLE of a partitioned table: the partitions are dropped with it
+statement ok
+DROP TABLE s.pt_ddl_cache.t_range
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_range%' ORDER BY 1
+----
+
+statement error
+SELECT count(*) FROM s.pt_ddl_cache.t_range_1
+----
+Table with name t_range_1 does not exist
+
+# the name of a dropped partition can be used for a new table
+statement ok
+CREATE TABLE s.pt_ddl_cache.t_range_2 (id INTEGER)
+
+query I
+SELECT count(*) FROM s.pt_ddl_cache.t_range_2
+----
+0
+
+# DROP TABLE of a partition that is partitioned
+statement ok
+DROP TABLE s.pt_ddl_cache.t_multi_lo
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_multi%' ORDER BY 1
+----
+t_multi
+t_multi_hi
+t_multi_hi_0
+t_multi_hi_1
+
+# CREATE OR REPLACE TABLE over a partitioned table
+statement ok
+CREATE OR REPLACE TABLE s.pt_ddl_cache.t_list (id INTEGER, grp INTEGER)
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_list%' ORDER BY 1
+----
+t_list
+
+# CREATE INDEX on a partitioned table: the indexes of the partitions
+statement ok
+CREATE INDEX t_hash_grp_idx ON s.pt_ddl_cache.t_hash (grp)
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+t_hash	t_hash_grp_idx
+t_hash_0	t_hash_0_grp_idx
+t_hash_1	t_hash_1_grp_idx
+t_hash_2	t_hash_2_grp_idx
+
+# DROP INDEX
+statement ok
+DROP INDEX s.pt_ddl_cache.t_hash_grp_idx
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+
+# the indexes of the partitions that were in the catalog before the index of the partitioned table is dropped
+statement ok
+CALL postgres_execute('pg', 'CREATE INDEX t_hash_val_idx ON pt_ddl_cache.t_hash (val)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+t_hash	t_hash_val_idx
+t_hash_0	t_hash_0_val_idx
+t_hash_1	t_hash_1_val_idx
+t_hash_2	t_hash_2_val_idx
+
+statement ok
+DROP INDEX s.pt_ddl_cache.t_hash_val_idx
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+
+# DROP TABLE of a partitioned table: the indexes of the partitions are dropped with them
+statement ok
+CREATE INDEX t_hash_id_idx ON s.pt_ddl_cache.t_hash (id)
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+4
+
+statement ok
+DROP TABLE s.pt_ddl_cache.t_hash
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_hash%' ORDER BY 1
+----
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+
+# in a transaction: two levels of partitions, the catalog is the same in the transaction and after it
+statement ok
+CREATE INDEX t_multi_grp_idx ON s.pt_ddl_cache.t_multi (grp)
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+t_multi	t_multi_grp_idx
+t_multi_hi	t_multi_hi_grp_idx
+t_multi_hi_0	t_multi_hi_0_grp_idx
+t_multi_hi_1	t_multi_hi_1_grp_idx
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.pt_ddl_cache.t_multi
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_multi%' ORDER BY 1
+----
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+0
+
+statement ok
+COMMIT
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_multi%' ORDER BY 1
+----
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+0
+
+# a table without partitions: its indexes are dropped with it
+statement ok
+CREATE INDEX t_list_grp_idx ON s.pt_ddl_cache.t_list (grp)
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+t_list	t_list_grp_idx
+
+statement ok
+DROP TABLE s.pt_ddl_cache.t_list
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+0
+
+# inheritance: Postgres does not drop a table that has children without CASCADE, the tables stay in the catalog
+statement error
+DROP TABLE s.pt_ddl_cache.t_inh
+----
+depend
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_inh%' ORDER BY 1
+----
+t_inh
+t_inh_1
+t_inh_2
+
+statement ok
+DROP TABLE s.pt_ddl_cache.t_inh CASCADE
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_inh%' ORDER BY 1
+----
+
+# the tables that are not partitions of the dropped tables are still there
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1
+----
+t_plain
+t_range_2
+
+query I
+SELECT count(*) FROM s.pt_ddl_cache.t_plain
+----
+300
+
+statement ok
+DETACH s
+
+endloop
+
+# With the staleness check of the catalog cache. The other attached database is detached: it has its own cache,
+# and the staleness check does not cover the indexes that are created and dropped by someone else
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_ddl_cache.t_part (id INT NOT NULL, grp INT) PARTITION BY RANGE (id);
+CREATE TABLE pt_ddl_cache.t_part_1 PARTITION OF pt_ddl_cache.t_part FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_ddl_cache.t_part_2 PARTITION OF pt_ddl_cache.t_part FOR VALUES FROM (101) TO (MAXVALUE);
+$$, prepare = false)
+
+statement ok
+DETACH pg
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_part%' ORDER BY 1
+----
+t_part
+t_part_1
+t_part_2
+
+statement ok
+CREATE INDEX t_part_grp_idx ON s.pt_ddl_cache.t_part (grp)
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+t_part	t_part_grp_idx
+t_part_1	t_part_1_grp_idx
+t_part_2	t_part_2_grp_idx
+
+statement ok
+DROP TABLE s.pt_ddl_cache.t_part
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_part%' ORDER BY 1
+----
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# information_schema does not tell which tables have partitions, and indexes are not read from it: the statements
+# work, the catalog has the index that was created through it
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_ddl_cache.t_part (id INT NOT NULL, grp INT) PARTITION BY RANGE (id);
+CREATE TABLE pt_ddl_cache.t_part_1 PARTITION OF pt_ddl_cache.t_part FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_ddl_cache.t_part_2 PARTITION OF pt_ddl_cache.t_part FOR VALUES FROM (101) TO (MAXVALUE);
+$$, prepare = false)
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE INDEX t_part_grp_idx ON s.pt_ddl_cache.t_part (grp)
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' ORDER BY 1, 2
+----
+t_part	t_part_grp_idx
+
+statement ok
+DROP INDEX s.pt_ddl_cache.t_part_grp_idx
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache'
+----
+0
+
+statement ok
+DROP TABLE s.pt_ddl_cache.t_part
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_ddl_cache' AND table_name LIKE 't_part%' ORDER BY 1
+----
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_ddl_cache CASCADE')

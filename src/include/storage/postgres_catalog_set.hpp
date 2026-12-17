@@ -59,6 +59,8 @@ public:
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	void ClearEntries();
+	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached
 	bool InvalidateEntry(const string &name);
@@ -88,6 +90,10 @@ protected:
 	//! Called before LoadEntries with the markers that were just read: entries that were read from Postgres in
 	//! advance must not be used when something could have changed since then
 	virtual void VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
+	}
+	//! Called with load_lock held when all the entries are removed from the cache: entries that were read from
+	//! Postgres in advance are older than what has made the cache invalid
+	virtual void EntriesCleared() {
 	}
 	void TryLoadEntries(ClientContext &context, PostgresTransaction &transaction);
 

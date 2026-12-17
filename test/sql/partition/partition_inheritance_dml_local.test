@@ -1,0 +1,180 @@
+# name: test/sql/partition/partition_inheritance_dml_local.test
+# description: DELETE, UPDATE and MERGE that are run by DuckDB (not as one statement in Postgres) with a table that has children (INHERITS) as the target
+# group: [partition]
+
+# The rows that DuckDB deletes or updates are found by row id (tableoid and ctid). A ctid is the position of a row
+# in one table: the parent and each of its children can have a row with the same ctid, so the statement that is
+# sent to Postgres names the table that stores the rows (DELETE FROM parent WHERE tableoid = ... AND ctid IN (...)).
+# The same is tested for partitioned tables in partition_delete_local.test, partition_update_local.test and
+# partition_merge_local.test.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (10), (610), (3000)) t(id)
+
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES (20, 'merged'), (1520, 'merged'), (9001, 'merged')) t(id, val)
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_inh
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_inherit_dml CASCADE;
+CREATE SCHEMA pt_inherit_dml;
+CREATE TABLE pt_inherit_dml.t_plain (id INT, grp INT, val TEXT, amount NUMERIC(10,2));
+INSERT INTO pt_inherit_dml.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 3000) i;
+CREATE TABLE pt_inherit_dml.t_inh (id INT, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_inherit_dml.t_inh_1 (CHECK (id > 600 AND id <= 1500)) INHERITS (pt_inherit_dml.t_inh);
+CREATE TABLE pt_inherit_dml.t_inh_2 (CHECK (id > 1500 AND id <= 2400)) INHERITS (pt_inherit_dml.t_inh);
+CREATE TABLE pt_inherit_dml.t_inh_extra (extra TEXT DEFAULT 'x') INHERITS (pt_inherit_dml.t_inh);
+INSERT INTO pt_inherit_dml.t_inh SELECT * FROM pt_inherit_dml.t_plain WHERE id <= 600;
+INSERT INTO pt_inherit_dml.t_inh_1 SELECT * FROM pt_inherit_dml.t_plain WHERE id > 600 AND id <= 1500;
+INSERT INTO pt_inherit_dml.t_inh_2 SELECT * FROM pt_inherit_dml.t_plain WHERE id > 1500 AND id <= 2400;
+INSERT INTO pt_inherit_dml.t_inh_extra SELECT * FROM pt_inherit_dml.t_plain WHERE id > 2400;
+ANALYZE pt_inherit_dml.t_plain;
+ANALYZE pt_inherit_dml.t_inh;
+ANALYZE pt_inherit_dml.t_inh_1;
+ANALYZE pt_inherit_dml.t_inh_2;
+ANALYZE pt_inherit_dml.t_inh_extra;
+$$, prepare = false)
+
+statement ok
+CALL postgres_clear_cache()
+
+# DELETE with a table of DuckDB
+query I
+DELETE FROM s.pt_inherit_dml.{tbl} AS t USING loc WHERE t.id = loc.id
+----
+3
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit_dml.{tbl}
+----
+2997	4497880
+
+query I
+SELECT count(*) FROM s.pt_inherit_dml.{tbl} WHERE id IN (10, 610, 3000)
+----
+0
+
+query I
+DELETE FROM s.pt_inherit_dml.{tbl} WHERE id IN (SELECT id + 1 FROM loc)
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit_dml.{tbl}
+----
+2995	4497258
+
+# DELETE with a filter
+query I
+DELETE FROM s.pt_inherit_dml.{tbl} WHERE id = 5
+----
+1
+
+query I
+DELETE FROM s.pt_inherit_dml.{tbl} WHERE id BETWEEN 1501 AND 1503
+----
+3
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit_dml.{tbl}
+----
+2991	4492747
+
+# UPDATE with a filter
+query I
+UPDATE s.pt_inherit_dml.{tbl} SET val = 'updated' WHERE id = 7
+----
+1
+
+query I
+SELECT id FROM s.pt_inherit_dml.{tbl} WHERE val = 'updated' ORDER BY id
+----
+7
+
+# UPDATE with a table of DuckDB
+query I
+UPDATE s.pt_inherit_dml.{tbl} AS t SET val = 'from loc', amount = -loc.id FROM loc WHERE t.id + 2 = loc.id
+----
+3
+
+query IT
+SELECT id, amount FROM s.pt_inherit_dml.{tbl} WHERE val = 'from loc' ORDER BY id
+----
+8	-10.00
+608	-610.00
+2998	-3000.00
+
+# UPDATE with an expression that is evaluated by DuckDB
+query I
+UPDATE s.pt_inherit_dml.{tbl} SET val = upper(val) WHERE id IN (30, 630)
+----
+2
+
+query IT
+SELECT id, val FROM s.pt_inherit_dml.{tbl} WHERE val LIKE 'VAL%' ORDER BY id
+----
+30	VAL_30
+630	VAL_630
+
+# MERGE with a table of DuckDB
+query I
+MERGE INTO s.pt_inherit_dml.{tbl} AS t USING src ON t.id = src.id
+WHEN MATCHED THEN UPDATE SET val = src.val
+WHEN NOT MATCHED THEN INSERT (id, grp, val, amount) VALUES (src.id, 0, src.val, 0)
+----
+3
+
+query I
+SELECT id FROM s.pt_inherit_dml.{tbl} WHERE val = 'merged' ORDER BY id
+----
+20
+1520
+9001
+
+query I
+MERGE INTO s.pt_inherit_dml.{tbl} AS t USING src ON t.id = src.id
+WHEN MATCHED THEN DELETE
+----
+3
+
+query II
+SELECT count(*), sum(id) FROM s.pt_inherit_dml.{tbl}
+----
+2989	4491207
+
+# the rows that have not been the target of a statement are not changed
+query I
+SELECT count(*) FROM (
+	SELECT id, grp, val, amount FROM s.pt_inherit_dml.{tbl}
+	WHERE id NOT IN (7, 8, 608, 2998, 30, 630)
+	EXCEPT
+	SELECT i, i % 5, 'val_' || i, i * 1.5 FROM range(1, 3001) t(i))
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_inherit_dml CASCADE')

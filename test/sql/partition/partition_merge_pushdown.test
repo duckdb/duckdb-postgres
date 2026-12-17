@@ -1,0 +1,191 @@
+# name: test/sql/partition/partition_merge_pushdown.test
+# description: MERGE INTO statements with a Postgres table as the source that are executed in Postgres as a whole (remote pushdown, Postgres 15+) change the same rows of a partitioned table as of a plain table
+# group: [partition]
+
+# Postgres 14 has no MERGE: the statements are executed by DuckDB there (the rows are updated and deleted by row id,
+# see partition_merge_local.test). The test only checks the rows, not where the statement is executed.
+# WHEN NOT MATCHED BY SOURCE (Postgres 17+) is tested in partition_merge_by_source.test.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_merge_pushdown CASCADE;
+CREATE SCHEMA pt_merge_pushdown;
+CREATE TABLE pt_merge_pushdown.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_merge_pushdown.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_merge_pushdown.t_range_1 PARTITION OF pt_merge_pushdown.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_merge_pushdown.t_range_2 PARTITION OF pt_merge_pushdown.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_merge_pushdown.t_range_3 PARTITION OF pt_merge_pushdown.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_merge_pushdown.t_range_def PARTITION OF pt_merge_pushdown.t_range DEFAULT;
+CREATE TABLE pt_merge_pushdown.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_merge_pushdown.t_list_01 PARTITION OF pt_merge_pushdown.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_merge_pushdown.t_list_2 PARTITION OF pt_merge_pushdown.t_list FOR VALUES IN (2);
+CREATE TABLE pt_merge_pushdown.t_list_def PARTITION OF pt_merge_pushdown.t_list DEFAULT;
+CREATE TABLE pt_merge_pushdown.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_merge_pushdown.t_hash_0 PARTITION OF pt_merge_pushdown.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_merge_pushdown.t_hash_1 PARTITION OF pt_merge_pushdown.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_merge_pushdown.t_hash_2 PARTITION OF pt_merge_pushdown.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_merge_pushdown.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_merge_pushdown.t_multi_lo PARTITION OF pt_merge_pushdown.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_merge_pushdown.t_multi_lo_012 PARTITION OF pt_merge_pushdown.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_merge_pushdown.t_multi_lo_rest PARTITION OF pt_merge_pushdown.t_multi_lo DEFAULT;
+CREATE TABLE pt_merge_pushdown.t_multi_hi PARTITION OF pt_merge_pushdown.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_merge_pushdown.t_multi_hi_0 PARTITION OF pt_merge_pushdown.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_merge_pushdown.t_multi_hi_1 PARTITION OF pt_merge_pushdown.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_merge_pushdown.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_merge_pushdown.t_range SELECT * FROM pt_merge_pushdown.t_plain;
+INSERT INTO pt_merge_pushdown.t_list SELECT * FROM pt_merge_pushdown.t_plain;
+INSERT INTO pt_merge_pushdown.t_hash SELECT * FROM pt_merge_pushdown.t_plain;
+INSERT INTO pt_merge_pushdown.t_multi SELECT * FROM pt_merge_pushdown.t_plain;
+CREATE TABLE pt_merge_pushdown.src (id INT, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_merge_pushdown.del AS SELECT i AS id, i % 5 AS grp FROM generate_series(290, 300) i;
+INSERT INTO pt_merge_pushdown.src VALUES (50, 0, 'm50', 1.00), (160, 0, 'm160', 2.00), (270, 0, 'm270', 3.00), (1001, 1, 'new1001', 4.00), (1002, 2, 'new1002', 5.00);
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+# update the rows that match, insert the rows that do not
+query I
+MERGE INTO s.pt_merge_pushdown.{tbl} AS t USING s.pt_merge_pushdown.src AS src ON t.id = src.id
+WHEN MATCHED THEN UPDATE SET val = src.val, amount = src.amount
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.grp, src.val, src.amount)
+----
+5
+
+query IITT
+SELECT * FROM s.pt_merge_pushdown.{tbl} WHERE val LIKE 'm%' OR val LIKE 'new%' ORDER BY id
+----
+50	0	m50	1.00
+160	0	m160	2.00
+270	0	m270	3.00
+1001	1	new1001	4.00
+1002	2	new1002	5.00
+
+query IIT
+SELECT count(*), sum(id), sum(amount) FROM s.pt_merge_pushdown.{tbl}
+----
+302	47153	67020.00
+
+# delete the rows that match
+query I
+MERGE INTO s.pt_merge_pushdown.{tbl} AS t USING s.pt_merge_pushdown.src AS src ON t.id = src.id + 1
+WHEN MATCHED THEN DELETE
+----
+4
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_pushdown.{tbl}
+----
+298	45668
+
+query I
+SELECT id FROM s.pt_merge_pushdown.{tbl} WHERE id % 100 IN (51, 61, 71) ORDER BY id
+----
+61
+71
+151
+171
+251
+261
+
+# conditional actions
+query I
+MERGE INTO s.pt_merge_pushdown.{tbl} AS t USING s.pt_merge_pushdown.src AS src ON t.id = src.id + 2
+WHEN MATCHED AND src.amount > 1.5 THEN DELETE
+WHEN MATCHED THEN UPDATE SET val = 'kept'
+WHEN NOT MATCHED AND src.id > 1001 THEN INSERT (id, val) VALUES (src.id + 2, 'inserted')
+----
+4
+
+query IT
+SELECT id, val FROM s.pt_merge_pushdown.{tbl} WHERE val IN ('kept', 'inserted') ORDER BY id
+----
+52	kept
+1004	inserted
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_pushdown.{tbl}
+----
+297	46238
+
+query I
+SELECT id FROM s.pt_merge_pushdown.{tbl} WHERE id % 100 IN (52, 62, 72) ORDER BY id
+----
+52
+62
+72
+152
+172
+252
+262
+
+# a source with rows of all the partitions (WHEN NOT MATCHED BY SOURCE is in partition_merge_by_source.test)
+query I
+MERGE INTO s.pt_merge_pushdown.{tbl} AS t USING s.pt_merge_pushdown.del AS d ON t.id = d.id
+WHEN MATCHED AND t.grp = d.grp THEN DELETE
+----
+11
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_pushdown.{tbl}
+----
+286	42993
+
+# a transaction that is rolled back
+statement ok
+BEGIN
+
+query I
+MERGE INTO s.pt_merge_pushdown.{tbl} AS t USING s.pt_merge_pushdown.src AS src ON t.id = src.id + 5
+WHEN MATCHED THEN UPDATE SET amount = -1
+WHEN NOT MATCHED THEN INSERT VALUES (src.id + 5, src.grp, 'rollback', -1)
+----
+5
+
+query I
+SELECT id FROM s.pt_merge_pushdown.{tbl} WHERE amount = -1 ORDER BY id
+----
+55
+165
+275
+1006
+1007
+
+statement ok
+ROLLBACK
+
+query III
+SELECT count(*), sum(id), count(*) FILTER (WHERE amount = -1) FROM s.pt_merge_pushdown.{tbl}
+----
+286	42993	0
+
+# the table is the same as the plain table
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_merge_pushdown.{tbl} EXCEPT SELECT * FROM s.pt_merge_pushdown.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_merge_pushdown.t_plain EXCEPT SELECT * FROM s.pt_merge_pushdown.{tbl})
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_merge_pushdown CASCADE')

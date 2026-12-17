@@ -263,6 +263,9 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				col_names += "ctid";
 			}
 			col_names_required = true;
+		} else if (column_id == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
+			col_names += bind_data.table_name.empty() ? "NULL" : "tableoid::BIGINT";
+			col_names_required = true;
 		} else {
 			col_names += PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY &&
@@ -450,7 +453,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
 		vector<LogicalType> types;
 		for (auto column_id : input.column_ids) {
-			types.push_back(column_id == COLUMN_IDENTIFIER_ROW_ID ? LogicalType::BIGINT : bind_data.types[column_id]);
+			types.push_back(IsVirtualColumn(column_id) ? LogicalType::BIGINT : bind_data.types[column_id]);
 		}
 		// the collection is allocated by the buffer manager: it is subject to the memory limit and can be spilled
 		// to disk

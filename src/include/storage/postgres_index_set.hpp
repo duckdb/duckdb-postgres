@@ -29,6 +29,10 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void EntriesCleared() override;
+
+private:
+	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;

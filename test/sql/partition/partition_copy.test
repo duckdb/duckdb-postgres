@@ -1,0 +1,206 @@
+# name: test/sql/partition/partition_copy.test
+# description: COPY ... TO a file from partitioned tables, COPY ... FROM a file into partitioned tables (CSV and postgres_binary), COPY FROM DATABASE with partitioned tables
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_copy CASCADE;
+CREATE SCHEMA pt_copy;
+CREATE TABLE pt_copy.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_copy.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_copy.t_range_1 PARTITION OF pt_copy.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_copy.t_range_2 PARTITION OF pt_copy.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_copy.t_range_3 PARTITION OF pt_copy.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_copy.t_range_def PARTITION OF pt_copy.t_range DEFAULT;
+CREATE TABLE pt_copy.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_copy.t_list_01 PARTITION OF pt_copy.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_copy.t_list_2 PARTITION OF pt_copy.t_list FOR VALUES IN (2);
+CREATE TABLE pt_copy.t_list_def PARTITION OF pt_copy.t_list DEFAULT;
+CREATE TABLE pt_copy.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_copy.t_hash_0 PARTITION OF pt_copy.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_copy.t_hash_1 PARTITION OF pt_copy.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_copy.t_hash_2 PARTITION OF pt_copy.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_copy.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_copy.t_multi_lo PARTITION OF pt_copy.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_copy.t_multi_lo_012 PARTITION OF pt_copy.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_copy.t_multi_lo_rest PARTITION OF pt_copy.t_multi_lo DEFAULT;
+CREATE TABLE pt_copy.t_multi_hi PARTITION OF pt_copy.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_copy.t_multi_hi_0 PARTITION OF pt_copy.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_copy.t_multi_hi_1 PARTITION OF pt_copy.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_copy.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_copy.t_range SELECT * FROM pt_copy.t_plain;
+INSERT INTO pt_copy.t_list SELECT * FROM pt_copy.t_plain;
+INSERT INTO pt_copy.t_hash SELECT * FROM pt_copy.t_plain;
+INSERT INTO pt_copy.t_multi SELECT * FROM pt_copy.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+# the table and a query on the table are written to a file
+statement ok
+COPY s.pt_copy.{tbl} TO '{TEST_DIR}/pt_copy_{tbl}.csv' (HEADER)
+
+statement ok
+COPY (SELECT id, val FROM s.pt_copy.{tbl} WHERE grp = 1 ORDER BY id) TO '{TEST_DIR}/pt_copy_{tbl}_query.csv' (HEADER)
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM read_csv('{TEST_DIR}/pt_copy_{tbl}.csv')
+----
+300	45150	600	67725.00
+
+query IIT
+SELECT count(*), sum(id), min(val) FROM read_csv('{TEST_DIR}/pt_copy_{tbl}_query.csv')
+----
+60	8910	val_1
+
+statement ok
+COPY (SELECT * FROM s.pt_copy.{tbl}) TO '{TEST_DIR}/pt_copy_{tbl}.bin' (FORMAT postgres_binary)
+
+query II
+SELECT count(*), sum(id) FROM read_postgres_binary('{TEST_DIR}/pt_copy_{tbl}.bin', columns = {id: 'INTEGER', grp: 'INTEGER', val: 'VARCHAR', amount: 'DECIMAL(10,2)'})
+----
+300	45150
+
+# the table is loaded from the files (all the rows are deleted: a DELETE with a filter is executed by DuckDB
+# without the remote pushdown, see partition_delete_local.test)
+query I
+DELETE FROM s.pt_copy.{tbl}
+----
+300
+
+query I
+COPY s.pt_copy.{tbl} FROM '{TEST_DIR}/pt_copy_{tbl}.csv' (HEADER)
+----
+300
+
+query I
+COPY s.pt_copy.{tbl} (id, val) FROM '{TEST_DIR}/pt_copy_{tbl}_query.csv' (HEADER)
+----
+60
+
+query IIIIT
+SELECT count(*), sum(id), count(grp), count(DISTINCT id), sum(amount) FROM s.pt_copy.{tbl}
+----
+360	54060	300	300	67725.00
+
+query I
+INSERT INTO s.pt_copy.{tbl} SELECT id + 1000, grp, val, amount FROM read_postgres_binary('{TEST_DIR}/pt_copy_{tbl}.bin', columns = {id: 'INTEGER', grp: 'INTEGER', val: 'VARCHAR', amount: 'DECIMAL(10,2)'}) WHERE id <= 100
+----
+100
+
+query III
+SELECT count(*), sum(id), count(DISTINCT id) FROM s.pt_copy.{tbl}
+----
+460	159110	400
+
+endloop
+
+# the rows are in their partitions again
+foreach tbl t_range t_list t_hash t_multi
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_copy.{tbl} EXCEPT SELECT * FROM s.pt_copy.t_plain)
+----
+0
+
+endloop
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_copy.t_range_2
+----
+120	101	200
+
+query I
+SELECT DISTINCT grp FROM s.pt_copy.t_list_def ORDER BY grp NULLS LAST
+----
+3
+4
+NULL
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_copy.t_multi_hi
+----
+280	151	1100
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_copy.t_range_def
+----
+100	1001	1100
+
+# a file with a row that fits no partition: nothing is loaded
+statement ok
+COPY (SELECT 150 AS id, 0 AS grp, 'fits' AS val, 1.5 AS amount UNION ALL SELECT -5000, 0, 'fits', 1.5 UNION ALL SELECT 5000, 0, 'does not fit', 1.5) TO '{TEST_DIR}/pt_copy_no_partition.csv' (HEADER)
+
+statement error
+COPY s.pt_copy.t_range_2 FROM '{TEST_DIR}/pt_copy_no_partition.csv' (HEADER)
+----
+violates partition constraint
+
+query I
+SELECT count(*) FROM s.pt_copy.t_range WHERE val LIKE '%fit%'
+----
+0
+
+statement ok
+DETACH s
+
+# COPY FROM DATABASE: the partitioned tables and the partitions are tables of the DuckDB database, each one with
+# the rows that it has in Postgres
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'pt_copy')
+
+statement ok
+ATTACH '{TEST_DIR}/pt_copy_{pushdown}.db' AS copy_db
+
+statement ok
+COPY FROM DATABASE s TO copy_db
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'copy_db'
+----
+21
+
+foreach tbl t_plain t_range t_range_1 t_range_2 t_range_3 t_range_def t_list t_list_01 t_list_2 t_list_def t_hash t_hash_0 t_hash_1 t_hash_2 t_multi t_multi_lo t_multi_lo_012 t_multi_lo_rest t_multi_hi t_multi_hi_0 t_multi_hi_1
+
+query I
+SELECT count(*) FROM (SELECT * FROM copy_db.pt_copy.{tbl} EXCEPT SELECT * FROM s.pt_copy.{tbl})
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM copy_db.pt_copy.{tbl}) = (SELECT count(*) FROM s.pt_copy.{tbl})
+----
+true
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM copy_db.pt_copy.t_range), (SELECT count(*) FROM copy_db.pt_copy.t_range_1), (SELECT count(*) FROM copy_db.pt_copy.t_multi_lo)
+----
+460	120	180
+
+statement ok
+DETACH copy_db
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_copy CASCADE')

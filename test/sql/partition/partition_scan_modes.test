@@ -1,0 +1,264 @@
+# name: test/sql/partition/partition_scan_modes.test
+# description: A partitioned table is read with every query mode (binary COPY, binary and text plain queries), scan setting and ATTACH option
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS pt_modes CASCADE;
+CREATE SCHEMA pt_modes;
+CREATE TABLE pt_modes.t_plain (id INT NOT NULL, b BOOLEAN, f DOUBLE PRECISION, n NUMERIC(12,3), t TEXT, d DATE, ts TIMESTAMP NOT NULL, u UUID, arr INT[], bin BYTEA);
+INSERT INTO pt_modes.t_plain
+SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 2 = 0 END, i / 4.0, i * 1.001,
+       CASE WHEN i % 11 = 0 THEN NULL ELSE repeat('x', i % 5) || i END, DATE '2023-12-15' + i,
+       TIMESTAMP '2023-12-15 12:30:00' + i * INTERVAL '1 day 1 hour',
+       ('00000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid, ARRAY[i, NULL, i * 2],
+       decode(lpad(to_hex(i), 4, '0'), 'hex')
+FROM generate_series(1, 120) i;
+$$, prepare = false)
+
+# monthly partitions, April is in the DEFAULT partition
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_modes.t_part (id INT NOT NULL, b BOOLEAN, f DOUBLE PRECISION, n NUMERIC(12,3), t TEXT, d DATE, ts TIMESTAMP NOT NULL, u UUID, arr INT[], bin BYTEA) PARTITION BY RANGE (ts);
+CREATE TABLE pt_modes.t_part_2023_12 PARTITION OF pt_modes.t_part FOR VALUES FROM ('2023-12-01') TO ('2024-01-01');
+CREATE TABLE pt_modes.t_part_2024_01 PARTITION OF pt_modes.t_part FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+CREATE TABLE pt_modes.t_part_2024_02 PARTITION OF pt_modes.t_part FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+CREATE TABLE pt_modes.t_part_2024_03 PARTITION OF pt_modes.t_part FOR VALUES FROM ('2024-03-01') TO ('2024-04-01');
+CREATE TABLE pt_modes.t_part_default PARTITION OF pt_modes.t_part DEFAULT;
+INSERT INTO pt_modes.t_part SELECT * FROM pt_modes.t_plain;
+ANALYZE pt_modes.t_part;
+$$, prepare = false)
+
+statement ok
+DETACH s
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach query_mode AUTO COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+foreach tbl t_plain t_part
+
+query IIIRTITTIII
+SELECT count(*), sum(id), count(*) FILTER (WHERE b), sum(f), sum(n), count(t), min(d), max(ts), count(DISTINCT u), sum(len(arr)), sum(octet_length(bin)) FROM s.pt_modes.{tbl}
+----
+120	7260	52	1815.0	7267.260	110	2023-12-16	2024-04-18 12:30:00	120	360	240
+
+query IIRTTTTTTT
+SELECT id, b, f, n, t, d, ts, u, arr, hex(bin) FROM s.pt_modes.{tbl} WHERE id = 46
+----
+46	true	11.5	46.046	x46	2024-01-30	2024-02-01 10:30:00	00000000-0000-0000-0000-000000000046	[46, NULL, 92]	002E
+
+# all the columns, all the rows
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.{tbl} EXCEPT SELECT * FROM s.pt_modes.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.t_plain EXCEPT SELECT * FROM s.pt_modes.{tbl})
+----
+0
+
+# filters on the partition key
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_modes.{tbl} WHERE ts >= TIMESTAMP '2024-02-01' AND ts < TIMESTAMP '2024-03-01'
+----
+28	46	73
+
+query I
+SELECT id FROM s.pt_modes.{tbl} WHERE ts = TIMESTAMP '2024-02-01 10:30:00'
+----
+46
+
+query TI
+SELECT date_trunc('month', ts)::DATE AS month, count(*) FROM s.pt_modes.{tbl} GROUP BY month ORDER BY month
+----
+2023-12-01	15
+2024-01-01	30
+2024-02-01	28
+2024-03-01	30
+2024-04-01	17
+
+query ITT
+SELECT id, t, arr FROM s.pt_modes.{tbl} WHERE b IS NULL AND id > 100 ORDER BY id
+----
+105	105	[105, NULL, 210]
+112	xx112	[112, NULL, 224]
+119	xxxx119	[119, NULL, 238]
+
+# the columns in another order
+query TTI
+SELECT u, arr, id FROM s.pt_modes.{tbl} WHERE id = 3
+----
+00000000-0000-0000-0000-000000000003	[3, NULL, 6]	3
+
+endloop
+
+# a partition
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_modes.t_part_2024_02
+----
+28	46	73
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_modes.t_part_default
+----
+17	104	120
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+# scan settings
+foreach setting pg_use_ctid_scan=false pg_use_text_protocol=true pg_enable_filter_pushdown=false pg_pages_per_task=1
+
+statement ok
+SET {setting}
+
+foreach tbl t_plain t_part t_part_2024_02
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.{tbl} EXCEPT SELECT * FROM s.pt_modes.t_plain)
+----
+0
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_modes.{tbl} WHERE ts >= TIMESTAMP '2024-02-01' AND ts < TIMESTAMP '2024-03-01'
+----
+28	46	73
+
+query IT
+SELECT id, arr FROM s.pt_modes.{tbl} WHERE id = 50
+----
+50	[50, NULL, 100]
+
+endloop
+
+endloop
+
+statement ok
+RESET pg_use_ctid_scan
+
+statement ok
+RESET pg_use_text_protocol
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+statement ok
+RESET pg_pages_per_task
+
+statement ok
+DETACH s
+
+# ATTACH options
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, READ_ONLY)
+
+query IIT
+SELECT count(*), sum(id), sum(n) FROM s.pt_modes.t_part
+----
+120	7260	7267.260
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.t_part EXCEPT SELECT * FROM s.pt_modes.t_plain)
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, ISOLATION_LEVEL 'READ COMMITTED')
+
+query IIT
+SELECT count(*), sum(id), sum(n) FROM s.pt_modes.t_part
+----
+120	7260	7267.260
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.t_part EXCEPT SELECT * FROM s.pt_modes.t_plain)
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, ISOLATION_LEVEL 'SERIALIZABLE')
+
+query IIT
+SELECT count(*), sum(id), sum(n) FROM s.pt_modes.t_part
+----
+120	7260	7267.260
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.t_part EXCEPT SELECT * FROM s.pt_modes.t_plain)
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
+
+query IIT
+SELECT count(*), sum(id), sum(n) FROM s.pt_modes.t_part
+----
+120	7260	7267.260
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_modes.t_part EXCEPT SELECT * FROM s.pt_modes.t_plain)
+----
+0
+
+statement ok
+DETACH s
+
+# only the schema of the partitioned table is loaded
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'pt_modes')
+
+query IIT
+SELECT count(*), sum(id), sum(n) FROM s.pt_modes.t_part
+----
+120	7260	7267.260
+
+query IIT
+SELECT count(*), sum(id), sum(n) FROM s.t_part
+----
+120	7260	7267.260
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.t_part EXCEPT SELECT * FROM s.t_plain)
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA pt_modes CASCADE')

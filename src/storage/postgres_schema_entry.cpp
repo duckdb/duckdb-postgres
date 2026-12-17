@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "storage/postgres_index_entry.hpp"
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -72,7 +73,11 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateFunction(CatalogTransactio
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
                                                             TableCatalogEntry &table) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	return indexes.CreateIndex(postgres_transaction, info, table);
+	auto result = indexes.CreateIndex(postgres_transaction, info, table);
+	// Postgres has created an index on every partition of a partitioned table: the indexes are loaded again
+	InvalidateDependentEntries(transaction.GetContext(), CatalogType::INDEX_ENTRY,
+	                           info.GetIndexName().GetIdentifierName());
+	return result;
 }
 
 string PGGetCreateViewSQL(PostgresSchemaEntry &schema, CreateViewInfo &info) {
@@ -188,6 +193,9 @@ void PostgresSchemaEntry::Scan(CatalogType type, const std::function<void(Catalo
 void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, info.GetQualifiedName().Name()));
 	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
+	// Postgres drops the indexes of a table and its partitions (with their indexes) with it, and the indexes of
+	// the partitions with the index of a partitioned table: they are removed from the cache as well
+	InvalidateDependentEntries(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
 	GetCatalogSet(info.type).DropEntry(postgres_transaction, info);
 }
 
@@ -208,6 +216,42 @@ void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name) 
 
 void PostgresSchemaEntry::InvalidateTables() {
 	tables.ClearEntries();
+}
+
+bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
+	auto table = tables.GetCachedEntry(table_name);
+	return table && table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
+}
+
+void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name) {
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// information_schema does not tell which tables have partitions, and the indexes are not read from it
+		return;
+	}
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+		if (!tables.GetCachedEntry(name)) {
+			// a new table
+			break;
+		}
+		if (TableHasChildren(name)) {
+			// the partitions (inheritance children) are dropped with the table
+			tables.ClearEntries();
+		}
+		// the indexes of the table (and of its partitions) are dropped with it
+		indexes.ClearEntries();
+		break;
+	case CatalogType::INDEX_ENTRY: {
+		auto index = indexes.GetCachedEntry(name);
+		if (index && TableHasChildren(index->Cast<PostgresIndexEntry>().table_name)) {
+			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
+			indexes.ClearEntries();
+		}
+		break;
+	}
+	default:
+		break;
+	}
 }
 
 PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {

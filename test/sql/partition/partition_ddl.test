@@ -1,0 +1,483 @@
+# name: test/sql/partition/partition_ddl.test
+# description: DDL statements (CREATE INDEX, DROP INDEX, ALTER TABLE, CREATE VIEW, DROP TABLE, CREATE OR REPLACE TABLE) with partitioned tables and partitions as the target
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_ddl CASCADE;
+CREATE SCHEMA pt_ddl;
+CREATE TABLE pt_ddl.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_ddl.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_ddl.t_range_1 PARTITION OF pt_ddl.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_ddl.t_range_2 PARTITION OF pt_ddl.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_ddl.t_range_3 PARTITION OF pt_ddl.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_ddl.t_range_def PARTITION OF pt_ddl.t_range DEFAULT;
+CREATE TABLE pt_ddl.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_ddl.t_list_01 PARTITION OF pt_ddl.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_ddl.t_list_2 PARTITION OF pt_ddl.t_list FOR VALUES IN (2);
+CREATE TABLE pt_ddl.t_list_def PARTITION OF pt_ddl.t_list DEFAULT;
+CREATE TABLE pt_ddl.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_ddl.t_hash_0 PARTITION OF pt_ddl.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_ddl.t_hash_1 PARTITION OF pt_ddl.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_ddl.t_hash_2 PARTITION OF pt_ddl.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_ddl.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_ddl.t_multi_lo PARTITION OF pt_ddl.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_ddl.t_multi_lo_012 PARTITION OF pt_ddl.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_ddl.t_multi_lo_rest PARTITION OF pt_ddl.t_multi_lo DEFAULT;
+CREATE TABLE pt_ddl.t_multi_hi PARTITION OF pt_ddl.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_ddl.t_multi_hi_0 PARTITION OF pt_ddl.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_ddl.t_multi_hi_1 PARTITION OF pt_ddl.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_ddl.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_ddl.t_range SELECT * FROM pt_ddl.t_plain;
+INSERT INTO pt_ddl.t_list SELECT * FROM pt_ddl.t_plain;
+INSERT INTO pt_ddl.t_hash SELECT * FROM pt_ddl.t_plain;
+INSERT INTO pt_ddl.t_multi SELECT * FROM pt_ddl.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# CREATE INDEX on a partitioned table creates an index on every partition
+statement ok
+CREATE INDEX t_range_grp_idx ON s.pt_ddl.t_range (grp)
+
+statement ok
+CREATE INDEX t_plain_grp_idx ON s.pt_ddl.t_plain (grp)
+
+query TT
+SELECT * FROM postgres_query('pg', $$SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'pt_ddl' ORDER BY 1, 2$$)
+----
+t_plain	t_plain_grp_idx
+t_range	t_range_grp_idx
+t_range_1	t_range_1_grp_idx
+t_range_2	t_range_2_grp_idx
+t_range_3	t_range_3_grp_idx
+t_range_def	t_range_def_grp_idx
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl' AND table_name IN ('t_plain', 't_range') ORDER BY 1, 2
+----
+t_plain	t_plain_grp_idx
+t_range	t_range_grp_idx
+
+# several columns, an expression
+statement ok
+CREATE INDEX t_range_multi_idx ON s.pt_ddl.t_range (grp, val)
+
+statement ok
+CREATE INDEX t_range_expr_idx ON s.pt_ddl.t_range ((id + grp))
+
+# a unique index has to include the partition key
+statement ok
+CREATE UNIQUE INDEX t_range_uq ON s.pt_ddl.t_range (id)
+
+statement ok
+CREATE UNIQUE INDEX t_list_uq ON s.pt_ddl.t_list (grp, id)
+
+statement error
+CREATE UNIQUE INDEX t_list_uq2 ON s.pt_ddl.t_list (id)
+----
+must include all partitioning columns
+
+statement error
+INSERT INTO s.pt_ddl.t_range VALUES (5, 0, 'duplicate', 0)
+----
+duplicate key value violates unique constraint
+
+statement error
+CREATE INDEX t_range_grp_idx ON s.pt_ddl.t_range (val)
+----
+already exists
+
+# an index on one partition, on a partition that is partitioned
+statement ok
+CREATE INDEX t_range_2_val_idx ON s.pt_ddl.t_range_2 (val)
+
+statement ok
+CREATE INDEX t_multi_lo_val_idx ON s.pt_ddl.t_multi_lo (val)
+
+query TT
+SELECT * FROM postgres_query('pg', $$SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'pt_ddl' AND indexname LIKE '%val_idx' AND indexname NOT LIKE '%grp%' ORDER BY 1, 2$$)
+----
+t_multi_lo	t_multi_lo_val_idx
+t_multi_lo_012	t_multi_lo_012_val_idx
+t_multi_lo_rest	t_multi_lo_rest_val_idx
+t_range_2	t_range_2_val_idx
+
+# the tables are still read and written
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_range WHERE grp = 2
+----
+60	8970
+
+query I
+INSERT INTO s.pt_ddl.t_range VALUES (301, 1, 'indexed', 0)
+----
+1
+
+# DROP INDEX
+statement ok
+DROP INDEX s.pt_ddl.t_range_grp_idx
+
+statement ok
+DROP INDEX s.pt_ddl.t_range_multi_idx
+
+statement ok
+DROP INDEX s.pt_ddl.t_range_expr_idx
+
+statement ok
+DROP INDEX s.pt_ddl.t_range_uq
+
+statement ok
+DROP INDEX s.pt_ddl.t_range_2_val_idx
+
+statement ok
+DROP INDEX IF EXISTS s.pt_ddl.t_range_grp_idx
+
+query TT
+SELECT * FROM postgres_query('pg', $$SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'pt_ddl' AND tablename LIKE 't_range%' ORDER BY 1, 2$$)
+----
+
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_ddl' AND table_name = 't_range' ORDER BY 1, 2
+----
+
+# ALTER TABLE ... ADD COLUMN: the partitions get the column
+statement ok
+ALTER TABLE s.pt_ddl.t_range ADD COLUMN extra INTEGER
+
+statement ok
+ALTER TABLE s.pt_ddl.t_range ADD COLUMN flag INTEGER DEFAULT 42
+
+query IIIIII
+SELECT count(*), count(extra), sum(flag), min(id), max(id), count(val) FROM s.pt_ddl.t_range
+----
+301	0	12642	1	301	301
+
+query IITTII
+SELECT * FROM s.pt_ddl.t_range_2 WHERE id = 150
+----
+150	0	val_150	225.00	NULL	42
+
+query I
+INSERT INTO s.pt_ddl.t_range VALUES (302, 2, 'added', 1.5, 7, 8)
+----
+1
+
+query I
+INSERT INTO s.pt_ddl.t_range (id, val) VALUES (303, 'default flag')
+----
+1
+
+query IITTII
+SELECT * FROM s.pt_ddl.t_range WHERE id > 301 ORDER BY id
+----
+302	2	added	1.50	7	8
+303	NULL	default flag	NULL	NULL	42
+
+query IITTII
+SELECT * FROM s.pt_ddl.t_range_def ORDER BY id
+----
+301	1	indexed	0.00	NULL	42
+302	2	added	1.50	7	8
+303	NULL	default flag	NULL	NULL	42
+
+# RENAME COLUMN
+statement ok
+ALTER TABLE s.pt_ddl.t_range RENAME COLUMN extra TO renamed
+
+query II
+SELECT id, renamed FROM s.pt_ddl.t_range WHERE renamed IS NOT NULL
+----
+302	7
+
+query II
+SELECT id, renamed FROM s.pt_ddl.t_range_def WHERE renamed IS NOT NULL
+----
+302	7
+
+statement error
+SELECT extra FROM s.pt_ddl.t_range_1
+----
+extra
+
+# DROP COLUMN
+statement ok
+ALTER TABLE s.pt_ddl.t_range DROP COLUMN renamed
+
+statement ok
+ALTER TABLE s.pt_ddl.t_range DROP COLUMN flag
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_ddl' AND table_name = 't_range' ORDER BY column_index
+----
+id
+grp
+val
+amount
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_ddl' AND table_name = 't_range_3' ORDER BY column_index
+----
+id
+grp
+val
+amount
+
+query IITT
+SELECT * FROM s.pt_ddl.t_range WHERE id > 300 ORDER BY id
+----
+301	1	indexed	0.00
+302	2	added	1.50
+303	NULL	default flag	NULL
+
+# the partition key cannot be dropped
+statement error
+ALTER TABLE s.pt_ddl.t_range DROP COLUMN id
+----
+partition key
+
+# the columns of a partition cannot be changed
+statement error
+ALTER TABLE s.pt_ddl.t_range_1 ADD COLUMN extra INTEGER
+----
+cannot add column to a partition
+
+statement error
+ALTER TABLE s.pt_ddl.t_range_1 DROP COLUMN val
+----
+cannot drop inherited column
+
+statement error
+ALTER TABLE s.pt_ddl.t_range_1 RENAME COLUMN val TO val2
+----
+cannot rename inherited column
+
+# ALTER TABLE in a transaction that is rolled back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.pt_ddl.t_range ADD COLUMN rolled_back INTEGER
+
+query I
+SELECT count(rolled_back) FROM s.pt_ddl.t_range_1
+----
+0
+
+statement ok
+ROLLBACK
+
+statement error
+SELECT rolled_back FROM s.pt_ddl.t_range
+----
+rolled_back
+
+statement error
+SELECT rolled_back FROM s.pt_ddl.t_range_1
+----
+rolled_back
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_range
+----
+303	46056
+
+# RENAME: a partition and the partitioned table
+statement ok
+ALTER TABLE s.pt_ddl.t_range_1 RENAME TO t_range_one
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_range_one
+----
+100	5050
+
+statement error
+SELECT count(*) FROM s.pt_ddl.t_range_1
+----
+does not exist
+
+statement ok
+ALTER TABLE s.pt_ddl.t_range RENAME TO t_renamed
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_renamed
+----
+303	46056
+
+statement error
+SELECT count(*) FROM s.pt_ddl.t_range
+----
+does not exist
+
+query I
+INSERT INTO s.pt_ddl.t_renamed VALUES (50000, 0, 'renamed', 0)
+----
+1
+
+query II
+SELECT count(*), max(id) FROM s.pt_ddl.t_range_def
+----
+4	50000
+
+# views
+statement ok
+CREATE VIEW s.pt_ddl.v_renamed AS SELECT id, val FROM pt_ddl.t_renamed WHERE id > 300
+
+query IT
+SELECT * FROM s.pt_ddl.v_renamed ORDER BY id
+----
+301	indexed
+302	added
+303	default flag
+50000	renamed
+
+statement ok
+DROP VIEW s.pt_ddl.v_renamed
+
+# DROP TABLE of a partition: its rows are gone
+statement ok
+DROP TABLE s.pt_ddl.t_range_2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_renamed
+----
+204	81006
+
+statement error
+SELECT count(*) FROM s.pt_ddl.t_range_2
+----
+does not exist
+
+statement ok
+DROP TABLE IF EXISTS s.pt_ddl.t_range_2
+
+# a row of the dropped partition goes to the DEFAULT partition now
+query I
+INSERT INTO s.pt_ddl.t_renamed VALUES (150, 0, 'default now', 0)
+----
+1
+
+query I
+SELECT id FROM s.pt_ddl.t_range_def WHERE id < 300
+----
+150
+
+# CREATE OR REPLACE TABLE over a partition: the new table is not a partition
+statement ok
+CREATE OR REPLACE TABLE s.pt_ddl.t_range_3 (id INTEGER, note VARCHAR)
+
+query I
+SELECT count(*) FROM s.pt_ddl.t_range_3
+----
+0
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_renamed
+----
+105	56106
+
+query TTT
+SELECT * FROM postgres_query('pg', $$SELECT relname, relkind::text, relispartition FROM pg_class WHERE relnamespace = 'pt_ddl'::regnamespace AND relname LIKE 't_r%' ORDER BY 1$$)
+----
+t_range_3	r	false
+t_range_def	r	true
+t_range_one	r	true
+t_renamed	p	false
+
+# CREATE TABLE IF NOT EXISTS keeps the partitioned table
+statement ok
+CREATE TABLE IF NOT EXISTS s.pt_ddl.t_renamed (id INTEGER)
+
+statement error
+CREATE TABLE s.pt_ddl.t_renamed (id INTEGER)
+----
+already exists
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_renamed
+----
+105	56106
+
+# DROP TABLE in a transaction that is rolled back
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.pt_ddl.t_renamed
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_renamed
+----
+105	56106
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_range_one
+----
+100	5050
+
+# DROP TABLE of a partitioned table drops its partitions
+statement ok
+DROP TABLE s.pt_ddl.t_renamed
+
+statement ok
+DROP TABLE s.pt_ddl.t_multi_lo
+
+query T
+SELECT * FROM postgres_query('pg', $$SELECT relname FROM pg_class WHERE relnamespace = 'pt_ddl'::regnamespace AND relkind IN ('r', 'p') AND (relname LIKE 't_r%' OR relname LIKE 't_multi%') ORDER BY 1$$)
+----
+t_multi
+t_multi_hi
+t_multi_hi_0
+t_multi_hi_1
+t_range_3
+
+query II
+SELECT count(*), min(id) FROM s.pt_ddl.t_multi
+----
+150	151
+
+# CREATE OR REPLACE TABLE over a partitioned table: the new table is a plain table
+statement ok
+CREATE OR REPLACE TABLE s.pt_ddl.t_hash AS SELECT * FROM s.pt_ddl.t_plain WHERE id <= 10
+
+query II
+SELECT count(*), sum(id) FROM s.pt_ddl.t_hash
+----
+10	55
+
+query TT
+SELECT * FROM postgres_query('pg', $$SELECT relname, relkind::text FROM pg_class WHERE relnamespace = 'pt_ddl'::regnamespace AND relname LIKE 't_hash%' ORDER BY 1$$)
+----
+t_hash	r
+
+statement ok
+DROP TABLE s.pt_ddl.t_list CASCADE
+
+query I
+SELECT * FROM postgres_query('pg', $$SELECT count(*) FROM pg_class WHERE relnamespace = 'pt_ddl'::regnamespace AND relname LIKE 't_list%'$$)
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_ddl CASCADE')

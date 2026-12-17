@@ -58,7 +58,11 @@ string CreateUpdateTable(const string &name, PostgresTableEntry &table, const ve
 		result += PostgresUtils::TypeToString(col.GetType());
 		result += ", ";
 	}
-	result += "__page_id_string VARCHAR) ON COMMIT DROP;";
+	result += "__page_id_string VARCHAR";
+	if (table.HasTableOidRowId()) {
+		result += ", __table_oid OID";
+	}
+	result += ") ON COMMIT DROP;";
 	return result;
 }
 
@@ -83,6 +87,14 @@ string GetUpdateSQL(const string &name, PostgresTableEntry &table, const vector<
 	result += " WHERE ";
 	result += PostgresUtils::WriteIdentifier(table.name.GetIdentifierName());
 	result += ".ctid=__page_id_string::TID";
+	if (table.HasTableOidRowId()) {
+		// a ctid is the position of a row in the table that stores it: the table can be a partition or a child
+		result += " AND ";
+		result += PostgresUtils::WriteIdentifier(table.name.GetIdentifierName());
+		result += ".tableoid=";
+		result += PostgresUtils::QuotePostgresIdentifier(name);
+		result += ".__table_oid";
+	}
 	return result;
 }
 
@@ -104,6 +116,9 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 		insert_types.push_back(col.GetType());
 	}
 	insert_types.push_back(LogicalType::VARCHAR);
+	if (postgres_table.HasTableOidRowId()) {
+		insert_types.push_back(LogicalType::BIGINT);
+	}
 	result->insert_chunk.Initialize(context, insert_types);
 	return std::move(result);
 }
@@ -126,9 +141,18 @@ SinkResultType PostgresUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 		auto &binding = expressions[i]->Cast<BoundReferenceExpression>();
 		gstate.insert_chunk.data[i].Reference(chunk.data[binding.Index()]);
 	}
+	// the row id columns are the last columns of the chunk, in the order of PostgresTableEntry::GetRowIdColumns
+	idx_t row_id_count = gstate.table.HasTableOidRowId() ? 2 : 1;
+	if (chunk.ColumnCount() < row_id_count || gstate.insert_chunk.ColumnCount() != expressions.size() + row_id_count) {
+		throw InternalException("UPDATE of a Postgres table: the row id columns are not in the plan");
+	}
+	idx_t row_id_index = chunk.ColumnCount() - row_id_count;
+	if (row_id_count > 1) {
+		gstate.insert_chunk.data[expressions.size() + 1].Reference(chunk.data[row_id_index + 1]);
+	}
 	// convert our row ids back into ctids
-	auto &row_identifiers = chunk.data[chunk.ColumnCount() - 1];
-	auto &ctid_vector = gstate.insert_chunk.data[gstate.insert_chunk.ColumnCount() - 1];
+	auto &row_identifiers = chunk.data[row_id_index];
+	auto &ctid_vector = gstate.insert_chunk.data[expressions.size()];
 	auto row_data = FlatVector::GetDataMutable<row_t>(row_identifiers);
 	auto varchar_data = FlatVector::GetDataMutable<string_t>(ctid_vector);
 
@@ -175,7 +199,8 @@ SinkFinalizeType PostgresUpdate::Finalize(Pipeline &pipeline, Event &event, Clie
 	auto &connection = transaction.GetConnection();
 	gstate.FinishCopyTo(context, connection);
 	// merge the update_info table into the actual table (i.e. perform the actual update)
-	connection.Execute(context, gstate.update_sql);
+	auto result = connection.Query(context, gstate.update_sql);
+	gstate.table.VerifyAffectedRows("UPDATE", result->AffectedRows(), gstate.update_count);
 	return SinkFinalizeType::READY;
 }
 

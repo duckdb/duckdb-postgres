@@ -1,0 +1,194 @@
+# name: test/sql/partition/partition_merge_local.test
+# description: MERGE INTO statements that are not executed in Postgres as a whole (the source is a DuckDB table, or the remote pushdown is disabled) change the same rows of a partitioned table as of a plain table
+# group: [partition]
+
+# The UPDATE and DELETE actions of such a MERGE address the rows of the target by row id (tableoid and ctid), like
+# the UPDATE and DELETE statements that are executed locally. The ctid of a row is only unique within its partition.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES (50, 0, 'm50', 1.00), (160, 0, 'm160', 2.00), (270, 0, 'm270', 3.00), (1001, 1, 'new1001', 4.00), (1002, 2, 'new1002', 5.00)) t(id, grp, val, amount)
+
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_merge_local CASCADE;
+CREATE SCHEMA pt_merge_local;
+CREATE TABLE pt_merge_local.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_merge_local.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_merge_local.t_range_1 PARTITION OF pt_merge_local.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_merge_local.t_range_2 PARTITION OF pt_merge_local.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_merge_local.t_range_3 PARTITION OF pt_merge_local.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_merge_local.t_range_def PARTITION OF pt_merge_local.t_range DEFAULT;
+CREATE TABLE pt_merge_local.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_merge_local.t_list_01 PARTITION OF pt_merge_local.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_merge_local.t_list_2 PARTITION OF pt_merge_local.t_list FOR VALUES IN (2);
+CREATE TABLE pt_merge_local.t_list_def PARTITION OF pt_merge_local.t_list DEFAULT;
+CREATE TABLE pt_merge_local.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_merge_local.t_hash_0 PARTITION OF pt_merge_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_merge_local.t_hash_1 PARTITION OF pt_merge_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_merge_local.t_hash_2 PARTITION OF pt_merge_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_merge_local.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_merge_local.t_multi_lo PARTITION OF pt_merge_local.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_merge_local.t_multi_lo_012 PARTITION OF pt_merge_local.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_merge_local.t_multi_lo_rest PARTITION OF pt_merge_local.t_multi_lo DEFAULT;
+CREATE TABLE pt_merge_local.t_multi_hi PARTITION OF pt_merge_local.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_merge_local.t_multi_hi_0 PARTITION OF pt_merge_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_merge_local.t_multi_hi_1 PARTITION OF pt_merge_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_merge_local.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_merge_local.t_range SELECT * FROM pt_merge_local.t_plain;
+INSERT INTO pt_merge_local.t_list SELECT * FROM pt_merge_local.t_plain;
+INSERT INTO pt_merge_local.t_hash SELECT * FROM pt_merge_local.t_plain;
+INSERT INTO pt_merge_local.t_multi SELECT * FROM pt_merge_local.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+# update the rows that match, insert the rows that do not
+query I
+MERGE INTO s.pt_merge_local.{tbl} AS t USING src ON t.id = src.id
+WHEN MATCHED THEN UPDATE SET val = src.val, amount = src.amount
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.grp, src.val, src.amount)
+----
+5
+
+query IITT
+SELECT * FROM s.pt_merge_local.{tbl} WHERE val LIKE 'm%' OR val LIKE 'new%' ORDER BY id
+----
+50	0	m50	1.00
+160	0	m160	2.00
+270	0	m270	3.00
+1001	1	new1001	4.00
+1002	2	new1002	5.00
+
+query IIT
+SELECT count(*), sum(id), sum(amount) FROM s.pt_merge_local.{tbl}
+----
+302	47153	67020.00
+
+# delete the rows that match
+query I
+MERGE INTO s.pt_merge_local.{tbl} AS t USING src ON t.id = src.id + 1
+WHEN MATCHED THEN DELETE
+----
+4
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_local.{tbl}
+----
+298	45668
+
+query I
+SELECT id FROM s.pt_merge_local.{tbl} WHERE id % 100 IN (51, 61, 71) ORDER BY id
+----
+61
+71
+151
+171
+251
+261
+
+# conditional actions
+query I
+MERGE INTO s.pt_merge_local.{tbl} AS t USING src ON t.id = src.id + 2
+WHEN MATCHED AND src.amount > 1.5 THEN DELETE
+WHEN MATCHED THEN UPDATE SET val = 'kept'
+WHEN NOT MATCHED AND src.id > 1001 THEN INSERT (id, val) VALUES (src.id + 2, 'inserted')
+----
+4
+
+query IT
+SELECT id, val FROM s.pt_merge_local.{tbl} WHERE val IN ('kept', 'inserted') ORDER BY id
+----
+52	kept
+1004	inserted
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_local.{tbl}
+----
+297	46238
+
+query I
+SELECT id FROM s.pt_merge_local.{tbl} WHERE id % 100 IN (52, 62, 72) ORDER BY id
+----
+52
+62
+72
+152
+172
+252
+262
+
+# the rows of the target that are not in the source
+query I
+MERGE INTO s.pt_merge_local.{tbl} AS t USING src ON t.id = src.id
+WHEN NOT MATCHED BY SOURCE AND t.id BETWEEN 290 AND 300 THEN DELETE
+----
+11
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_local.{tbl}
+----
+286	42993
+
+# a transaction that is rolled back
+statement ok
+BEGIN
+
+query I
+MERGE INTO s.pt_merge_local.{tbl} AS t USING src ON t.id = src.id + 5
+WHEN MATCHED THEN UPDATE SET amount = -1
+WHEN NOT MATCHED THEN INSERT VALUES (src.id + 5, src.grp, 'rollback', -1)
+----
+5
+
+query I
+SELECT id FROM s.pt_merge_local.{tbl} WHERE amount = -1 ORDER BY id
+----
+55
+165
+275
+1006
+1007
+
+statement ok
+ROLLBACK
+
+query III
+SELECT count(*), sum(id), count(*) FILTER (WHERE amount = -1) FROM s.pt_merge_local.{tbl}
+----
+286	42993	0
+
+# the table is the same as the plain table
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_merge_local.{tbl} EXCEPT SELECT * FROM s.pt_merge_local.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_merge_local.t_plain EXCEPT SELECT * FROM s.pt_merge_local.{tbl})
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_merge_local CASCADE')

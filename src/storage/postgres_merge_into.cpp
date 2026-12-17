@@ -54,8 +54,10 @@ unique_ptr<MergeIntoOperator> PostgresPlanMergeIntoAction(PostgresCatalog &catal
 	}
 	case MergeActionType::MERGE_DELETE: {
 		LogicalDelete delete_op(op.table, TableIndex(0));
-		auto ref = make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, op.row_id_start);
-		delete_op.expressions.push_back(std::move(ref));
+		// the row id columns are the trailing columns of the merge input
+		for (idx_t i = op.row_id_start; i < child_plan.types.size(); i++) {
+			delete_op.expressions.push_back(make_uniq<BoundReferenceExpression>(child_plan.types[i], i));
+		}
 		delete_op.bound_constraints = std::move(bound_constraints);
 		result->op = catalog.PlanDelete(context, planner, delete_op, child_plan);
 		break;

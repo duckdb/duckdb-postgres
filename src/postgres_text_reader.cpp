@@ -428,6 +428,8 @@ PostgresReadResult PostgresTextReader::Read(DataChunk &output) {
 			PostgresType ctid_type;
 			ctid_type.info = PostgresTypeAnnotation::CTID;
 			ConvertVector(scan_chunk.data[c], output.data[c], ctid_type, scan_chunk.size());
+		} else if (col_idx == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
+			ConvertVector(scan_chunk.data[c], output.data[c], PostgresType(), scan_chunk.size());
 		} else {
 			ConvertVector(scan_chunk.data[c], output.data[c], bind_data.postgres_types[col_idx], scan_chunk.size());
 		}

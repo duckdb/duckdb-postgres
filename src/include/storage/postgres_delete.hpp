@@ -17,11 +17,15 @@ namespace duckdb {
 
 class PostgresDelete : public PhysicalOperator {
 public:
-	PostgresDelete(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table, idx_t row_id_index);
+	PostgresDelete(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table, idx_t row_id_index,
+	               optional_idx table_oid_index);
 
 	//! The table to delete from
 	TableCatalogEntry &table;
+	//! The column with the ctid of the row
 	idx_t row_id_index;
+	//! The column with the OID of the table that stores the row (if it is a part of the row id)
+	optional_idx table_oid_index;
 
 public:
 	// Source interface

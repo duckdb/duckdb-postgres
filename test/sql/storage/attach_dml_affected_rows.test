@@ -1,0 +1,214 @@
+# name: test/sql/storage/attach_dml_affected_rows.test
+# description: DELETE, UPDATE and MERGE INTO that are run by DuckDB fail when Postgres changes more rows than the rows that were selected for the statement
+# group: [storage]
+
+# The rows are sent to Postgres as row ids (the ctid; the ctid and the tableoid for a table with partitions). A
+# statement that changes more rows than the row ids it has got must not be committed. Rules that replace the
+# statement are used here to make Postgres change other rows.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS dml_affected_rows CASCADE;
+CREATE SCHEMA dml_affected_rows;
+CREATE TABLE dml_affected_rows.plain AS SELECT i AS id, 'val_' || i AS val FROM generate_series(1, 100) i;
+CREATE TABLE dml_affected_rows.log AS SELECT i FROM generate_series(1, 5) i;
+CREATE TABLE dml_affected_rows.replaced AS SELECT * FROM dml_affected_rows.plain;
+CREATE RULE replaced_delete AS ON DELETE TO dml_affected_rows.replaced DO INSTEAD DELETE FROM dml_affected_rows.log;
+CREATE RULE replaced_update AS ON UPDATE TO dml_affected_rows.replaced DO INSTEAD UPDATE dml_affected_rows.log SET i = i + 100;
+CREATE TABLE dml_affected_rows.also AS SELECT * FROM dml_affected_rows.plain;
+CREATE TABLE dml_affected_rows.also_log (id INT);
+CREATE RULE also_delete AS ON DELETE TO dml_affected_rows.also DO ALSO INSERT INTO dml_affected_rows.also_log SELECT i FROM generate_series(1, 10) i;
+CREATE TABLE dml_affected_rows.skipped AS SELECT * FROM dml_affected_rows.plain;
+CREATE FUNCTION dml_affected_rows.skip_odd() RETURNS trigger AS $f$ BEGIN IF OLD.id % 2 = 1 THEN RETURN NULL; END IF; RETURN OLD; END $f$ LANGUAGE plpgsql;
+CREATE TRIGGER skipped_delete BEFORE DELETE ON dml_affected_rows.skipped FOR EACH ROW EXECUTE FUNCTION dml_affected_rows.skip_odd();
+$$, prepare = false)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (10), (11), (20), (20)) t(id)
+
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES (30, 'merged'), (31, 'merged'), (1000, 'merged')) t(id, val)
+
+# the remote pushdown does not change these statements: they use tables of DuckDB
+foreach pushdown true false
+
+statement ok
+DETACH s
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a table without rules: Postgres changes the rows of the row ids (the same row can be selected more than once)
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.dml_affected_rows.plain AS t USING loc WHERE t.id = loc.id
+----
+4
+
+query I
+UPDATE s.dml_affected_rows.plain AS t SET val = 'updated' FROM loc WHERE t.id = loc.id + 1
+----
+3
+
+query I
+MERGE INTO s.dml_affected_rows.plain AS t USING src ON t.id = src.id
+WHEN MATCHED AND src.id = 30 THEN DELETE
+WHEN MATCHED THEN UPDATE SET val = src.val
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.val)
+----
+3
+
+query II
+SELECT count(*), sum(id) FROM s.dml_affected_rows.plain
+----
+97	5979
+
+query IT
+SELECT id, val FROM s.dml_affected_rows.plain WHERE val IN ('updated', 'merged') ORDER BY id
+----
+12	updated
+21	updated
+31	merged
+1000	merged
+
+statement ok
+ROLLBACK
+
+# the rule deletes 5 rows of another table instead of the 2 rows of the statement
+statement error
+DELETE FROM s.dml_affected_rows.replaced AS t USING loc WHERE t.id = loc.id AND loc.id < 20
+----
+<REGEX>:.*DELETE of the Postgres table "dml_affected_rows"."replaced": Postgres has changed 5 rows, while 2 rows were selected.*
+
+# nothing is committed
+query II
+SELECT count(*), sum(i) FROM s.dml_affected_rows.log
+----
+5	15
+
+query I
+SELECT count(*) FROM s.dml_affected_rows.replaced
+----
+100
+
+statement error
+UPDATE s.dml_affected_rows.replaced AS t SET val = 'updated' FROM loc WHERE t.id = loc.id AND loc.id < 20
+----
+<REGEX>:.*UPDATE of the Postgres table "dml_affected_rows"."replaced": Postgres has changed 5 rows, while 2 rows were selected.*
+
+query II
+SELECT count(*), sum(i) FROM s.dml_affected_rows.log
+----
+5	15
+
+statement error
+MERGE INTO s.dml_affected_rows.replaced AS t USING src ON t.id = src.id
+WHEN MATCHED THEN DELETE
+----
+<REGEX>:.*Postgres has changed 5 rows, while 2 rows were selected.*
+
+statement error
+MERGE INTO s.dml_affected_rows.replaced AS t USING src ON t.id = src.id
+WHEN MATCHED THEN UPDATE SET val = src.val
+----
+<REGEX>:.*Postgres has changed 5 rows, while 2 rows were selected.*
+
+query II
+SELECT count(*), sum(i) FROM s.dml_affected_rows.log
+----
+5	15
+
+# in a transaction: the statements before it are not committed either
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.dml_affected_rows.plain VALUES (500, 'not committed')
+----
+1
+
+statement error
+DELETE FROM s.dml_affected_rows.replaced AS t USING loc WHERE t.id = loc.id AND loc.id < 20
+----
+Postgres has changed 5 rows
+
+statement error
+SELECT count(*) FROM s.dml_affected_rows.log
+----
+Current transaction is aborted
+
+# the transaction is aborted: it is rolled back
+statement ok
+COMMIT
+
+query II
+SELECT count(*), sum(i) FROM s.dml_affected_rows.log
+----
+5	15
+
+query I
+SELECT count(*) FROM s.dml_affected_rows.plain WHERE id = 500
+----
+0
+
+# the same number of rows as selected is not an error: the check does not know that they are other rows
+query I
+DELETE FROM s.dml_affected_rows.replaced AS t USING range(1, 6) r(id) WHERE t.id = r.id
+----
+5
+
+query I
+SELECT count(*) FROM s.dml_affected_rows.log
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO dml_affected_rows.log SELECT i FROM generate_series(1, 5) i')
+
+# a rule that runs another statement in addition: Postgres reports the rows of the DELETE
+query I
+DELETE FROM s.dml_affected_rows.also AS t USING loc WHERE t.id = loc.id AND loc.id = 10
+----
+1
+
+query II
+SELECT (SELECT count(*) FROM s.dml_affected_rows.also), (SELECT count(*) FROM s.dml_affected_rows.also_log)
+----
+99	10
+
+statement ok
+CALL postgres_execute('s', $$
+INSERT INTO dml_affected_rows.also VALUES (10, 'val_10');
+TRUNCATE dml_affected_rows.also_log;
+$$, prepare = false)
+
+# a trigger that skips rows: Postgres changes less rows than selected
+query I
+DELETE FROM s.dml_affected_rows.skipped AS t USING loc WHERE t.id = loc.id
+----
+4
+
+query I
+SELECT id FROM s.dml_affected_rows.skipped WHERE id IN (10, 11, 20) ORDER BY id
+----
+11
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO dml_affected_rows.skipped VALUES (10, ''val_10''), (20, ''val_20'')')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA dml_affected_rows CASCADE')

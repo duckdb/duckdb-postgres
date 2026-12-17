@@ -1,0 +1,626 @@
+# name: test/sql/partition/partition_scan.test
+# description: Queries over partitioned tables (range, list, hash, multi-level, attached partitions with another column order) return the same results as over a plain table with the same rows
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS pt_scan CASCADE;
+DROP SCHEMA IF EXISTS pt_scan_other CASCADE;
+CREATE SCHEMA pt_scan;
+CREATE SCHEMA pt_scan_other;
+$$, prepare = false)
+
+# the reference: a plain table
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_plain (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2));
+INSERT INTO pt_scan.t_plain
+SELECT i, CASE WHEN i % 50 = 0 THEN NULL ELSE i % 5 END, CASE WHEN i % 97 = 0 THEN NULL ELSE 'val_' || i END,
+       DATE '2024-01-01' + (i % 365), i * 1.25
+FROM generate_series(1, 1000) i;
+$$, prepare = false)
+
+# RANGE partitions with a DEFAULT partition, the statistics are collected (relpages of the parent is -1)
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_range (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_scan.t_range_1 PARTITION OF pt_scan.t_range FOR VALUES FROM (MINVALUE) TO (251);
+CREATE TABLE pt_scan.t_range_2 PARTITION OF pt_scan.t_range FOR VALUES FROM (251) TO (501);
+CREATE TABLE pt_scan.t_range_3 PARTITION OF pt_scan.t_range FOR VALUES FROM (501) TO (751);
+CREATE TABLE pt_scan.t_range_def PARTITION OF pt_scan.t_range DEFAULT;
+INSERT INTO pt_scan.t_range SELECT * FROM pt_scan.t_plain;
+ANALYZE pt_scan.t_range;
+$$, prepare = false)
+
+# LIST partitions, NULL is one of the listed values
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_list (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_scan.t_list_01 PARTITION OF pt_scan.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_scan.t_list_2 PARTITION OF pt_scan.t_list FOR VALUES IN (2);
+CREATE TABLE pt_scan.t_list_3null PARTITION OF pt_scan.t_list FOR VALUES IN (3, NULL);
+CREATE TABLE pt_scan.t_list_def PARTITION OF pt_scan.t_list DEFAULT;
+INSERT INTO pt_scan.t_list SELECT * FROM pt_scan.t_plain;
+$$, prepare = false)
+
+# HASH partitions
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_hash (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_scan.t_hash_0 PARTITION OF pt_scan.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE pt_scan.t_hash_1 PARTITION OF pt_scan.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE pt_scan.t_hash_2 PARTITION OF pt_scan.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE pt_scan.t_hash_3 PARTITION OF pt_scan.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+INSERT INTO pt_scan.t_hash SELECT * FROM pt_scan.t_plain;
+$$, prepare = false)
+
+# two levels: RANGE partitions that are partitioned by LIST and by HASH
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_multi (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY RANGE (d);
+CREATE TABLE pt_scan.t_multi_h1 PARTITION OF pt_scan.t_multi FOR VALUES FROM ('2024-01-01') TO ('2024-07-01') PARTITION BY LIST (grp);
+CREATE TABLE pt_scan.t_multi_h1_even PARTITION OF pt_scan.t_multi_h1 FOR VALUES IN (0, 2, 4);
+CREATE TABLE pt_scan.t_multi_h1_rest PARTITION OF pt_scan.t_multi_h1 DEFAULT;
+CREATE TABLE pt_scan.t_multi_h2 PARTITION OF pt_scan.t_multi FOR VALUES FROM ('2024-07-01') TO ('2025-01-01') PARTITION BY HASH (id);
+CREATE TABLE pt_scan.t_multi_h2_0 PARTITION OF pt_scan.t_multi_h2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_scan.t_multi_h2_1 PARTITION OF pt_scan.t_multi_h2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_scan.t_multi SELECT * FROM pt_scan.t_plain;
+ANALYZE pt_scan.t_multi;
+$$, prepare = false)
+
+# the parent has a dropped column, two partitions were created as tables with another physical column order
+# (one of them with a dropped column, the other one in another schema) and attached
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_mixed (id INT NOT NULL, obsolete INT, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_scan.t_mixed_1 PARTITION OF pt_scan.t_mixed FOR VALUES FROM (MINVALUE) TO (334);
+ALTER TABLE pt_scan.t_mixed DROP COLUMN obsolete;
+CREATE TABLE pt_scan.t_mixed_2 (amount NUMERIC(10,2), junk INT, d DATE, val TEXT, grp INT, id INT NOT NULL);
+ALTER TABLE pt_scan.t_mixed_2 DROP COLUMN junk;
+ALTER TABLE pt_scan.t_mixed ATTACH PARTITION pt_scan.t_mixed_2 FOR VALUES FROM (334) TO (667);
+CREATE TABLE pt_scan_other.t_mixed_3 (val TEXT, id INT NOT NULL, grp INT, amount NUMERIC(10,2), d DATE);
+ALTER TABLE pt_scan.t_mixed ATTACH PARTITION pt_scan_other.t_mixed_3 FOR VALUES FROM (667) TO (MAXVALUE);
+INSERT INTO pt_scan.t_mixed SELECT * FROM pt_scan.t_plain;
+$$, prepare = false)
+
+# a partitioned table without partitions and a partitioned table with an empty partition
+statement ok
+CALL postgres_execute('s', $$
+CREATE TABLE pt_scan.t_nopart (id INT, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE pt_scan.t_empty (id INT, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE pt_scan.t_empty_1 PARTITION OF pt_scan.t_empty FOR VALUES FROM (0) TO (10);
+$$, prepare = false)
+
+statement ok
+DETACH s
+
+statement ok
+CREATE TABLE loc AS SELECT i AS id, i * 10 AS x FROM range(245, 256) t(i)
+
+# with the remote pushdown whole queries are executed in Postgres, without it the tables are scanned
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi t_mixed
+
+query IIIIIII
+SELECT count(*), sum(id), min(id), max(id), count(grp), count(val), sum(amount) FROM s.pt_scan.{tbl}
+----
+1000	500500	1	1000	980	990	625625.00
+
+query I
+SELECT count(*) FROM s.pt_scan.{tbl}
+----
+1000
+
+# the table is the same as the plain table
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_scan.{tbl} EXCEPT SELECT * FROM s.pt_scan.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_scan.t_plain EXCEPT SELECT * FROM s.pt_scan.{tbl})
+----
+0
+
+# filters
+query IITTT
+SELECT * FROM s.pt_scan.{tbl} WHERE id = 500
+----
+500	NULL	val_500	2024-05-15	625.00
+
+query IIT
+SELECT id, grp, val FROM s.pt_scan.{tbl} WHERE id BETWEEN 248 AND 252 ORDER BY id
+----
+248	3	val_248
+249	4	val_249
+250	NULL	val_250
+251	1	val_251
+252	2	val_252
+
+query IT
+SELECT id, d FROM s.pt_scan.{tbl} WHERE id IN (1, 250, 499, 500, 750, 1000, 2000) ORDER BY id
+----
+1	2024-01-02
+250	2024-09-07
+499	2024-05-14
+500	2024-05-15
+750	2024-01-21
+1000	2024-09-27
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE grp IS NULL
+----
+20	10500
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE grp = 3
+----
+200	100100
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE grp IN (0, 4)
+----
+380	190300
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE grp <> 2
+----
+780	390100
+
+query I
+SELECT id FROM s.pt_scan.{tbl} WHERE val LIKE 'val_99%' ORDER BY id
+----
+99
+990
+991
+992
+993
+994
+995
+996
+997
+998
+999
+
+query I
+SELECT id FROM s.pt_scan.{tbl} WHERE val IS NULL ORDER BY id
+----
+97
+194
+291
+388
+485
+582
+679
+776
+873
+970
+
+query I
+SELECT id FROM s.pt_scan.{tbl} WHERE d = DATE '2024-07-01' ORDER BY id
+----
+182
+547
+912
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE d >= DATE '2024-06-29' AND d < DATE '2024-07-03'
+----
+12	6558
+
+query IT
+SELECT id, d FROM s.pt_scan.{tbl} WHERE id IN (181, 182, 183, 547) ORDER BY id
+----
+181	2024-06-30
+182	2024-07-01
+183	2024-07-02
+547	2024-07-01
+
+query IT
+SELECT id, amount FROM s.pt_scan.{tbl} WHERE amount > 1245 ORDER BY id
+----
+997	1246.25
+998	1247.50
+999	1248.75
+1000	1250.00
+
+query II
+SELECT id, grp FROM s.pt_scan.{tbl} WHERE id > 990 AND grp <> 1 ORDER BY id
+----
+992	2
+993	3
+994	4
+995	0
+997	2
+998	3
+999	4
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE id > 300 AND d BETWEEN DATE '2024-03-01' AND DATE '2024-09-30' AND (grp = 2 OR grp IS NULL)
+----
+94	67045
+
+# a filter that is not executed in Postgres without the remote pushdown
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE id % 125 = 0
+----
+8	4500
+
+# no rows
+query IITTT
+SELECT * FROM s.pt_scan.{tbl} WHERE id > 5000
+----
+
+query I
+SELECT count(*) FROM s.pt_scan.{tbl} WHERE id < 0 OR grp = 7
+----
+0
+
+# projections
+query TI
+SELECT val, id FROM s.pt_scan.{tbl} WHERE id < 4 ORDER BY id
+----
+val_1	1
+val_2	2
+val_3	3
+
+query T
+SELECT amount FROM s.pt_scan.{tbl} ORDER BY amount DESC LIMIT 3
+----
+1250.00
+1248.75
+1247.50
+
+# LIMIT and OFFSET
+query I
+SELECT id FROM s.pt_scan.{tbl} ORDER BY id DESC LIMIT 3 OFFSET 2
+----
+998
+997
+996
+
+query I
+SELECT count(*) FROM (SELECT id FROM s.pt_scan.{tbl} LIMIT 10)
+----
+10
+
+query I
+SELECT count(*) FROM (SELECT id FROM s.pt_scan.{tbl} LIMIT 5 OFFSET 998)
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_scan.{tbl} LIMIT 0)
+----
+0
+
+# aggregates
+query IIITT
+SELECT grp, count(*), sum(id), min(d), max(amount) FROM s.pt_scan.{tbl} GROUP BY grp ORDER BY grp NULLS LAST
+----
+0	180	90000	2024-01-01	1243.75
+1	200	99700	2024-01-02	1245.00
+2	200	99900	2024-01-03	1246.25
+3	200	100100	2024-01-04	1247.50
+4	200	100300	2024-01-05	1248.75
+NULL	20	10500	2024-01-21	1250.00
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.{tbl} WHERE d < DATE '2024-07-01' GROUP BY grp ORDER BY grp NULLS LAST
+----
+0	100
+1	111
+2	108
+3	108
+4	108
+NULL	10
+
+query II
+SELECT count(DISTINCT d), count(DISTINCT grp) FROM s.pt_scan.{tbl}
+----
+365	5
+
+query I
+SELECT DISTINCT grp FROM s.pt_scan.{tbl} ORDER BY grp NULLS FIRST
+----
+NULL
+0
+1
+2
+3
+4
+
+# window function
+query III
+SELECT id, grp, row_number() OVER (PARTITION BY grp ORDER BY id) FROM s.pt_scan.{tbl} WHERE id <= 6 ORDER BY id
+----
+1	1	1
+2	2	1
+3	3	1
+4	4	1
+5	0	1
+6	1	2
+
+# joins: with itself, with a plain table, with a DuckDB table
+query IT
+SELECT a.id, b.val FROM s.pt_scan.{tbl} a JOIN s.pt_scan.{tbl} b ON a.id = b.id - 1 WHERE a.id IN (249, 499, 749) ORDER BY a.id
+----
+249	val_250
+499	val_500
+749	val_750
+
+query I
+SELECT count(*) FROM s.pt_scan.{tbl} a JOIN s.pt_scan.t_plain b ON a.id = b.id + 500
+----
+500
+
+query I
+SELECT count(*) FROM s.pt_scan.t_plain a LEFT JOIN s.pt_scan.{tbl} b ON a.id = b.id + 500 WHERE b.id IS NULL
+----
+500
+
+query IIT
+SELECT count(*), sum(x), sum(amount) FROM s.pt_scan.{tbl} JOIN loc USING (id)
+----
+11	27500	3437.50
+
+query I
+SELECT id FROM s.pt_scan.{tbl} WHERE id IN (SELECT id + 500 FROM loc WHERE x % 20 = 0) ORDER BY id
+----
+746
+748
+750
+752
+754
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.{tbl}, range(3)
+----
+3000	1501500
+
+# subqueries, CTEs, set operations
+query IT
+SELECT id, val FROM s.pt_scan.{tbl} WHERE id = (SELECT max(id) FROM s.pt_scan.{tbl})
+----
+1000	val_1000
+
+query I
+WITH c AS (SELECT grp, count(*) AS cnt FROM s.pt_scan.{tbl} GROUP BY grp) SELECT sum(cnt) FROM c
+----
+1000
+
+query I
+SELECT count(*) FROM (SELECT id FROM s.pt_scan.{tbl} WHERE id <= 10 UNION ALL SELECT id FROM s.pt_scan.{tbl} WHERE id > 995)
+----
+15
+
+# prepared statement
+statement ok
+PREPARE q AS SELECT count(*), sum(id) FROM s.pt_scan.{tbl} WHERE id < $1 AND grp = $2
+
+query II
+EXECUTE q(251, 3)
+----
+50	6275
+
+query II
+EXECUTE q(1001, 0)
+----
+180	90000
+
+statement ok
+DEALLOCATE q
+
+# several scans of the table in one transaction
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.pt_scan.{tbl} WHERE id <= 500
+----
+500
+
+query I
+SELECT count(*) FROM s.pt_scan.{tbl} a, s.pt_scan.{tbl} b WHERE a.id = b.id AND a.grp = 1
+----
+200
+
+statement ok
+COMMIT
+
+endloop
+
+# the partitions are tables as well
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.t_range_1
+----
+250	31375
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.t_range_2
+----
+250	93875
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.t_range_3
+----
+250	156375
+
+query IIII
+SELECT count(*), sum(id), min(id), max(id) FROM s.pt_scan.t_range_def
+----
+250	218875	751	1000
+
+query IIT
+SELECT id, grp, val FROM s.pt_scan.t_range_2 WHERE id < 253 ORDER BY id
+----
+251	1	val_251
+252	2	val_252
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.t_list_01 GROUP BY grp ORDER BY grp
+----
+0	180
+1	200
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.t_list_2 GROUP BY grp ORDER BY grp
+----
+2	200
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.t_list_3null GROUP BY grp ORDER BY grp NULLS LAST
+----
+3	200
+NULL	20
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.t_list_def GROUP BY grp ORDER BY grp
+----
+4	200
+
+# every hash partition has rows, each row is in one of them
+query I
+SELECT count(*) FROM (SELECT count(*) AS cnt FROM s.pt_scan.t_hash_0 UNION ALL SELECT count(*) FROM s.pt_scan.t_hash_1 UNION ALL SELECT count(*) FROM s.pt_scan.t_hash_2 UNION ALL SELECT count(*) FROM s.pt_scan.t_hash_3) WHERE cnt > 0
+----
+4
+
+query II
+SELECT count(*), count(DISTINCT id) FROM (SELECT id FROM s.pt_scan.t_hash_0 UNION ALL SELECT id FROM s.pt_scan.t_hash_1 UNION ALL SELECT id FROM s.pt_scan.t_hash_2 UNION ALL SELECT id FROM s.pt_scan.t_hash_3)
+----
+1000	1000
+
+# a partition that is partitioned
+query III
+SELECT count(*), min(d), max(d) FROM s.pt_scan.t_multi_h1
+----
+545	2024-01-01	2024-06-30
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.t_multi_h1_even GROUP BY grp ORDER BY grp
+----
+0	100
+2	108
+4	108
+
+query II
+SELECT grp, count(*) FROM s.pt_scan.t_multi_h1_rest GROUP BY grp ORDER BY grp NULLS LAST
+----
+1	111
+3	108
+NULL	10
+
+query III
+SELECT count(*), min(d), max(d) FROM s.pt_scan.t_multi_h2
+----
+455	2024-07-01	2024-12-30
+
+query I
+SELECT (SELECT count(*) FROM s.pt_scan.t_multi_h2_0) + (SELECT count(*) FROM s.pt_scan.t_multi_h2_1)
+----
+455
+
+# the partitions that have another column order than the parent
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_scan' AND table_name = 't_mixed' ORDER BY column_index
+----
+id
+grp
+val
+d
+amount
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_scan' AND table_name = 't_mixed_2' ORDER BY column_index
+----
+amount
+d
+val
+grp
+id
+
+query TTTII
+SELECT * FROM s.pt_scan.t_mixed_2 WHERE id = 500
+----
+625.00	2024-05-15	val_500	NULL	500
+
+query IIII
+SELECT count(*), sum(id), min(id), max(id) FROM s.pt_scan.t_mixed_2
+----
+333	166500	334	666
+
+query TIITT
+SELECT * FROM s.pt_scan_other.t_mixed_3 WHERE id = 1000
+----
+val_1000	1000	NULL	1250.00	2024-09-27
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan_other.t_mixed_3
+----
+334	278389
+
+query II
+SELECT count(*), sum(id) FROM s.pt_scan.t_mixed_1
+----
+333	55611
+
+# empty partitioned tables
+query IT
+SELECT * FROM s.pt_scan.t_nopart
+----
+
+query I
+SELECT count(*) FROM s.pt_scan.t_nopart
+----
+0
+
+query I
+SELECT count(*) FROM s.pt_scan.t_nopart WHERE id = 1
+----
+0
+
+query IT
+SELECT * FROM s.pt_scan.t_empty
+----
+
+query II
+SELECT count(*), max(id) FROM s.pt_scan.t_empty
+----
+0	NULL
+
+query IT
+SELECT * FROM s.pt_scan.t_empty_1
+----
+
+query I
+SELECT count(*) FROM s.pt_scan.t_plain p LEFT JOIN s.pt_scan.t_nopart n ON p.id = n.id WHERE n.id IS NULL
+----
+1000
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA pt_scan CASCADE;
+DROP SCHEMA pt_scan_other CASCADE;
+$$, prepare = false)

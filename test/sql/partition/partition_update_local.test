@@ -1,0 +1,299 @@
+# name: test/sql/partition/partition_update_local.test
+# description: UPDATE statements that are not executed in Postgres as a whole (they use DuckDB tables, or the remote pushdown is disabled) update the same rows of a partitioned table as of a plain table
+# group: [partition]
+
+# Such an UPDATE scans the table for the row ids of the rows to update (tableoid and ctid), copies the new values
+# into a temporary table and then runs
+# "UPDATE tbl SET ... FROM tmp WHERE tbl.ctid = tmp.ctid AND tbl.tableoid = tmp.tableoid". The ctid of a row is only
+# unique within its partition.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (10), (110)) t(id)
+
+statement ok
+CREATE TABLE loc_all AS SELECT i AS id FROM range(1, 301) t(i)
+
+# with the remote pushdown (the default) the statements that only use Postgres tables are executed in Postgres
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_update_local CASCADE;
+CREATE SCHEMA pt_update_local;
+CREATE TABLE pt_update_local.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_update_local.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_update_local.t_range_1 PARTITION OF pt_update_local.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_update_local.t_range_2 PARTITION OF pt_update_local.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_update_local.t_range_3 PARTITION OF pt_update_local.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_update_local.t_range_def PARTITION OF pt_update_local.t_range DEFAULT;
+CREATE TABLE pt_update_local.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_update_local.t_list_01 PARTITION OF pt_update_local.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_update_local.t_list_2 PARTITION OF pt_update_local.t_list FOR VALUES IN (2);
+CREATE TABLE pt_update_local.t_list_def PARTITION OF pt_update_local.t_list DEFAULT;
+CREATE TABLE pt_update_local.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_update_local.t_hash_0 PARTITION OF pt_update_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_update_local.t_hash_1 PARTITION OF pt_update_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_update_local.t_hash_2 PARTITION OF pt_update_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_update_local.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_update_local.t_multi_lo PARTITION OF pt_update_local.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_update_local.t_multi_lo_012 PARTITION OF pt_update_local.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_update_local.t_multi_lo_rest PARTITION OF pt_update_local.t_multi_lo DEFAULT;
+CREATE TABLE pt_update_local.t_multi_hi PARTITION OF pt_update_local.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_update_local.t_multi_hi_0 PARTITION OF pt_update_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_update_local.t_multi_hi_1 PARTITION OF pt_update_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_update_local.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_update_local.t_range SELECT * FROM pt_update_local.t_plain;
+INSERT INTO pt_update_local.t_list SELECT * FROM pt_update_local.t_plain;
+INSERT INTO pt_update_local.t_hash SELECT * FROM pt_update_local.t_plain;
+INSERT INTO pt_update_local.t_multi SELECT * FROM pt_update_local.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+# executed in Postgres with the remote pushdown
+query I
+UPDATE s.pt_update_local.{tbl} SET val = 'upd' WHERE id = 7
+----
+1
+
+query I
+SELECT id FROM s.pt_update_local.{tbl} WHERE val = 'upd' ORDER BY id
+----
+7
+
+# a join with a DuckDB table: the rows are updated by row id
+query II
+EXPLAIN UPDATE s.pt_update_local.{tbl} AS t SET val = 'joined', amount = 0 FROM loc WHERE t.id = loc.id
+----
+physical_plan	<REGEX>:.*Pg Update.*
+
+query I
+UPDATE s.pt_update_local.{tbl} AS t SET val = 'joined', amount = 0 FROM loc WHERE t.id = loc.id
+----
+2
+
+query IT
+SELECT id, amount FROM s.pt_update_local.{tbl} WHERE val = 'joined' ORDER BY id
+----
+10	0.00
+110	0.00
+
+query IT
+SELECT count(*), sum(amount) FROM s.pt_update_local.{tbl}
+----
+300	67545.00
+
+# a subquery on a DuckDB table
+query I
+UPDATE s.pt_update_local.{tbl} SET amount = amount + 1000 WHERE id IN (SELECT id + 5 FROM loc)
+----
+2
+
+query IT
+SELECT id, amount FROM s.pt_update_local.{tbl} WHERE amount > 1000 ORDER BY id
+----
+15	1022.50
+115	1172.50
+
+# an expression that is not executed in Postgres when the case mapping of the database differs from the one of DuckDB
+query I
+UPDATE s.pt_update_local.{tbl} SET val = upper(val) WHERE grp = 3 AND id <= 50
+----
+10
+
+query II
+SELECT count(*), sum(id) FROM s.pt_update_local.{tbl} WHERE val LIKE 'VAL_%'
+----
+10	255
+
+# every row gets a value of its own
+query I
+UPDATE s.pt_update_local.{tbl} AS t SET val = concat('row_', t.id) FROM loc_all WHERE t.id = loc_all.id
+----
+300
+
+query I
+SELECT count(*) FROM s.pt_update_local.{tbl} WHERE val = 'row_' || id
+----
+300
+
+# NULL
+query I
+UPDATE s.pt_update_local.{tbl} AS t SET val = NULL FROM loc WHERE t.id = loc.id + 1
+----
+2
+
+query I
+SELECT id FROM s.pt_update_local.{tbl} WHERE val IS NULL ORDER BY id
+----
+11
+111
+
+# the partition key is updated: the rows move to other partitions
+query I
+UPDATE s.pt_update_local.{tbl} AS t SET id = t.id + 1000 FROM loc WHERE t.id = loc.id + 2
+----
+2
+
+query IT
+SELECT id, val FROM s.pt_update_local.{tbl} WHERE id > 1000 ORDER BY id
+----
+1012	row_12
+1112	row_112
+
+query I
+UPDATE s.pt_update_local.{tbl} AS t SET grp = 7 FROM loc WHERE t.id = loc.id + 3
+----
+2
+
+query I
+SELECT id FROM s.pt_update_local.{tbl} WHERE grp = 7 ORDER BY id
+----
+13
+113
+
+# a transaction that is rolled back
+statement ok
+BEGIN
+
+query I
+UPDATE s.pt_update_local.{tbl} AS t SET amount = -1 FROM loc WHERE t.id = loc.id + 4
+----
+2
+
+query I
+SELECT id FROM s.pt_update_local.{tbl} WHERE amount = -1 ORDER BY id
+----
+14
+114
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM s.pt_update_local.{tbl} WHERE amount = -1
+----
+0
+
+query IIIT
+SELECT count(*), count(DISTINCT id), sum(id), sum(amount) FROM s.pt_update_local.{tbl}
+----
+300	300	47150	69545.00
+
+# the table is the same as the plain table
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_update_local.{tbl} EXCEPT SELECT * FROM s.pt_update_local.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_update_local.t_plain EXCEPT SELECT * FROM s.pt_update_local.{tbl})
+----
+0
+
+endloop
+
+# the rows that have got a new partition key are in the partitions of the new key
+query I
+SELECT id FROM s.pt_update_local.t_range_def ORDER BY id
+----
+1012
+1112
+
+query I
+SELECT id FROM s.pt_update_local.t_list_def WHERE grp = 7 ORDER BY id
+----
+13
+113
+
+query I
+SELECT count(*) FROM s.pt_update_local.t_list_def WHERE grp NOT IN (3, 4, 7)
+----
+0
+
+query I
+SELECT id FROM s.pt_update_local.t_multi_hi WHERE id < 151 OR id > 300 ORDER BY id
+----
+1012
+1112
+
+statement ok
+DETACH s
+
+endloop
+
+# rows of a partition that is partitioned itself, the remote pushdown is disabled
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_update_local CASCADE;
+CREATE SCHEMA pt_update_local;
+CREATE TABLE pt_update_local.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_update_local.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_update_local.t_range_1 PARTITION OF pt_update_local.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_update_local.t_range_2 PARTITION OF pt_update_local.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_update_local.t_range_3 PARTITION OF pt_update_local.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_update_local.t_range_def PARTITION OF pt_update_local.t_range DEFAULT;
+CREATE TABLE pt_update_local.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_update_local.t_list_01 PARTITION OF pt_update_local.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_update_local.t_list_2 PARTITION OF pt_update_local.t_list FOR VALUES IN (2);
+CREATE TABLE pt_update_local.t_list_def PARTITION OF pt_update_local.t_list DEFAULT;
+CREATE TABLE pt_update_local.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_update_local.t_hash_0 PARTITION OF pt_update_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_update_local.t_hash_1 PARTITION OF pt_update_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_update_local.t_hash_2 PARTITION OF pt_update_local.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_update_local.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_update_local.t_multi_lo PARTITION OF pt_update_local.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_update_local.t_multi_lo_012 PARTITION OF pt_update_local.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_update_local.t_multi_lo_rest PARTITION OF pt_update_local.t_multi_lo DEFAULT;
+CREATE TABLE pt_update_local.t_multi_hi PARTITION OF pt_update_local.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_update_local.t_multi_hi_0 PARTITION OF pt_update_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_update_local.t_multi_hi_1 PARTITION OF pt_update_local.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_update_local.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_update_local.t_range SELECT * FROM pt_update_local.t_plain;
+INSERT INTO pt_update_local.t_list SELECT * FROM pt_update_local.t_plain;
+INSERT INTO pt_update_local.t_hash SELECT * FROM pt_update_local.t_plain;
+INSERT INTO pt_update_local.t_multi SELECT * FROM pt_update_local.t_plain;
+$$, prepare = false)
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+UPDATE s.pt_update_local.t_multi_hi SET val = 'upd' WHERE id = 155
+----
+1
+
+query I
+SELECT id FROM s.pt_update_local.t_multi WHERE val = 'upd' ORDER BY id
+----
+155
+
+query I
+UPDATE s.pt_update_local.t_multi_lo AS t SET val = 'joined' FROM loc WHERE t.id = loc.id
+----
+2
+
+query I
+SELECT id FROM s.pt_update_local.t_multi WHERE val = 'joined' ORDER BY id
+----
+10
+110
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_update_local CASCADE')
