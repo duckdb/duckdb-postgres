@@ -1,0 +1,327 @@
+# name: test/sql/partition/partition_catalog_cache.test
+# description: Changes of partitioned tables and partitions that are made outside of DuckDB (new, attached, detached and dropped partitions, column changes) are picked up by the catalog cache like the changes of plain tables
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+# with the staleness check every change is visible in the next statement, without it (the default) the columns
+# are loaded again after a statement has failed with "column / relation does not exist"
+foreach staleness true false
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = {staleness}
+
+statement ok
+CALL postgres_execute('ext', $$
+DROP SCHEMA IF EXISTS pt_cache CASCADE;
+CREATE SCHEMA pt_cache;
+CREATE TABLE pt_cache.t_plain (id INT NOT NULL, val TEXT, extra INT);
+CREATE TABLE pt_cache.t_part (id INT NOT NULL, val TEXT, extra INT) PARTITION BY RANGE (id);
+CREATE TABLE pt_cache.t_part_1 PARTITION OF pt_cache.t_part FOR VALUES FROM (0) TO (100);
+CREATE TABLE pt_cache.t_part_2 PARTITION OF pt_cache.t_part FOR VALUES FROM (100) TO (200);
+INSERT INTO pt_cache.t_plain SELECT i, 'val_' || i, i FROM generate_series(0, 199) i;
+INSERT INTO pt_cache.t_part SELECT * FROM pt_cache.t_plain;
+$$, prepare = false)
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the tables are in the cache
+foreach tbl t_plain t_part t_part_1
+
+query I
+SELECT count(extra) > 0 FROM s.pt_cache.{tbl}
+----
+true
+
+endloop
+
+# a column is dropped
+statement ok
+CALL postgres_execute('ext', $$
+ALTER TABLE pt_cache.t_plain DROP COLUMN extra;
+ALTER TABLE pt_cache.t_part DROP COLUMN extra;
+$$, prepare = false)
+
+foreach tbl t_plain t_part t_part_1 t_part_2
+
+# without the staleness check the first statement can fail, it removes the table from the cache
+statement maybe
+SELECT * FROM s.pt_cache.{tbl} LIMIT 1
+----
+does not exist
+
+query I
+SELECT column_name FROM (DESCRIBE SELECT * FROM s.pt_cache.{tbl})
+----
+id
+val
+
+query I
+SELECT count(*) = count(val) AND count(*) > 0 FROM s.pt_cache.{tbl}
+----
+true
+
+endloop
+
+query I
+INSERT INTO s.pt_cache.t_part VALUES (50, 'two columns'), (150, 'two columns')
+----
+2
+
+# a column is renamed
+statement ok
+CALL postgres_execute('ext', $$
+ALTER TABLE pt_cache.t_plain RENAME COLUMN val TO val2;
+ALTER TABLE pt_cache.t_part RENAME COLUMN val TO val2;
+$$, prepare = false)
+
+foreach tbl t_plain t_part t_part_1 t_part_2
+
+statement maybe
+SELECT * FROM s.pt_cache.{tbl} LIMIT 1
+----
+does not exist
+
+query I
+SELECT count(val2) > 0 FROM s.pt_cache.{tbl}
+----
+true
+
+endloop
+
+query I
+INSERT INTO s.pt_cache.t_part (id, val2) VALUES (51, 'renamed'), (151, 'renamed')
+----
+2
+
+query I
+UPDATE s.pt_cache.t_part SET val2 = 'updated' WHERE val2 = 'renamed'
+----
+2
+
+query I
+SELECT count(*) FROM s.pt_cache.t_part WHERE val2 = 'updated'
+----
+2
+
+# a partition is detached: it is a table of its own
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pt_cache.t_part DETACH PARTITION pt_cache.t_part_2')
+
+query II
+SELECT count(*), max(id) FROM s.pt_cache.t_part
+----
+102	99
+
+query II
+SELECT count(*), min(id) FROM s.pt_cache.t_part_2
+----
+102	100
+
+statement error
+INSERT INTO s.pt_cache.t_part VALUES (152, 'no partition')
+----
+no partition of relation
+
+query I
+INSERT INTO s.pt_cache.t_part_2 VALUES (1000, 'not a partition')
+----
+1
+
+# and attached again with other bounds
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pt_cache.t_part ATTACH PARTITION pt_cache.t_part_2 FOR VALUES FROM (100) TO (2000)')
+
+query II
+SELECT count(*), max(id) FROM s.pt_cache.t_part
+----
+205	1000
+
+query I
+INSERT INTO s.pt_cache.t_part VALUES (1500, 'attached')
+----
+1
+
+query I
+SELECT id FROM s.pt_cache.t_part_2 WHERE id > 200 ORDER BY id
+----
+1000
+1500
+
+# a partition is dropped
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE pt_cache.t_part_1')
+
+query II
+SELECT count(*), min(id) FROM s.pt_cache.t_part
+----
+104	100
+
+statement maybe
+SELECT count(*) FROM s.pt_cache.t_part_1
+----
+does not exist
+
+statement error
+SELECT count(*) FROM s.pt_cache.t_part_1
+----
+Table with name t_part_1 does not exist
+
+# a table with the name of the dropped partition is attached as a partition
+statement ok
+CALL postgres_execute('ext', $$
+CREATE TABLE pt_cache.t_part_1 (val2 TEXT, id INT NOT NULL);
+INSERT INTO pt_cache.t_part_1 VALUES ('standalone', 5);
+ALTER TABLE pt_cache.t_part ATTACH PARTITION pt_cache.t_part_1 FOR VALUES FROM (0) TO (100);
+$$, prepare = false)
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.pt_cache.t_part WHERE id < 100
+----
+5	standalone
+
+query TI
+SELECT * FROM s.pt_cache.t_part_1
+----
+standalone	5
+
+# the partitioned table is dropped, a plain table gets its name
+statement ok
+CALL postgres_execute('ext', $$
+DROP TABLE pt_cache.t_part;
+CREATE TABLE pt_cache.t_part (a INT, b INT);
+INSERT INTO pt_cache.t_part VALUES (1, 2);
+$$, prepare = false)
+
+statement maybe
+SELECT * FROM s.pt_cache.t_part
+----
+does not exist
+
+query II
+SELECT * FROM s.pt_cache.t_part
+----
+1	2
+
+statement maybe
+SELECT count(*) FROM s.pt_cache.t_part_2
+----
+does not exist
+
+statement error
+SELECT count(*) FROM s.pt_cache.t_part_2
+----
+Table with name t_part_2 does not exist
+
+# a plain table is dropped, a partitioned table gets its name
+statement ok
+CALL postgres_execute('ext', $$
+DROP TABLE pt_cache.t_plain;
+CREATE TABLE pt_cache.t_plain (k INT, v TEXT) PARTITION BY LIST (k);
+CREATE TABLE pt_cache.t_plain_1 PARTITION OF pt_cache.t_plain FOR VALUES IN (1);
+INSERT INTO pt_cache.t_plain VALUES (1, 'partitioned now');
+$$, prepare = false)
+
+statement maybe
+SELECT * FROM s.pt_cache.t_plain
+----
+does not exist
+
+query IT
+SELECT * FROM s.pt_cache.t_plain
+----
+1	partitioned now
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+# with the staleness check new tables, and so new partitions, are visible in the next statement
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_cache' ORDER BY 1
+----
+t_part
+t_plain
+t_plain_1
+
+statement ok
+CALL postgres_execute('ext', $$
+CREATE TABLE pt_cache.t_plain_2 PARTITION OF pt_cache.t_plain FOR VALUES IN (2);
+INSERT INTO pt_cache.t_plain VALUES (2, 'new partition');
+$$, prepare = false)
+
+query IT
+SELECT * FROM s.pt_cache.t_plain_2
+----
+2	new partition
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_cache' ORDER BY 1
+----
+t_part
+t_plain
+t_plain_1
+t_plain_2
+
+# a column is added to the partitioned table: the partitions have it too
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pt_cache.t_plain ADD COLUMN added INT DEFAULT 7')
+
+query ITI
+SELECT * FROM s.pt_cache.t_plain ORDER BY k
+----
+1	partitioned now	7
+2	new partition	7
+
+query ITI
+SELECT * FROM s.pt_cache.t_plain_2
+----
+2	new partition	7
+
+query I
+INSERT INTO s.pt_cache.t_plain VALUES (1, 'three columns', 8)
+----
+1
+
+# the partitioned table is dropped with its partitions
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE pt_cache.t_plain')
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_cache' ORDER BY 1
+----
+t_part
+
+statement error
+SELECT * FROM s.pt_cache.t_plain_1
+----
+Table with name t_plain_1 does not exist
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA pt_cache CASCADE')

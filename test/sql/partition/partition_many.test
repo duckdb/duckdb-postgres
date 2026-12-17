@@ -1,0 +1,367 @@
+# name: test/sql/partition/partition_many.test
+# description: Partitioned tables with many partitions (200 RANGE partitions, 64 HASH partitions): catalog, scans, inserts, statements that are run by Postgres, catalog cache
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# t_range: the partition p<N> has the ids N * 10 ... N * 10 + 9
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_many CASCADE;
+CREATE SCHEMA pt_many;
+CREATE TABLE pt_many.t_plain (id INT, grp INT, val TEXT);
+CREATE TABLE pt_many.t_range (id INT, grp INT, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE pt_many.t_hash (id INT, grp INT, val TEXT) PARTITION BY HASH (id);
+DO $do$
+BEGIN
+	FOR i IN 0..199 LOOP
+		EXECUTE format('CREATE TABLE pt_many.t_range_p%s PARTITION OF pt_many.t_range FOR VALUES FROM (%s) TO (%s)', i, i * 10, i * 10 + 10);
+	END LOOP;
+	FOR i IN 0..63 LOOP
+		EXECUTE format('CREATE TABLE pt_many.t_hash_p%s PARTITION OF pt_many.t_hash FOR VALUES WITH (MODULUS 64, REMAINDER %s)', i, i);
+	END LOOP;
+END
+$do$;
+CREATE TABLE pt_many.t_range_def PARTITION OF pt_many.t_range DEFAULT;
+$$, prepare = false)
+
+statement ok
+CREATE TABLE loc AS SELECT i * 7 AS id FROM range(300) t(i)
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the catalog: each partition is a table
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_many'
+----
+268
+
+query II
+SELECT count(*), count(DISTINCT table_name) FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_many'
+----
+804	268
+
+query I
+SELECT count(*) FROM (SHOW TABLES FROM s.pt_many) WHERE name LIKE 't_range_p%'
+----
+200
+
+foreach tbl t_plain t_range t_hash
+
+# empty tables
+query II
+SELECT count(*), sum(id) FROM s.pt_many.{tbl}
+----
+0	NULL
+
+query I
+INSERT INTO s.pt_many.{tbl} SELECT i, i % 7, 'val_' || i FROM range(2000) t(i)
+----
+2000
+
+query I
+INSERT INTO s.pt_many.{tbl} VALUES (5000, 0, 'value'), (-1, 1, 'value'), (NULL, 2, 'value')
+----
+3
+
+query IIII
+SELECT count(*), sum(id), sum(grp), count(DISTINCT id) FROM s.pt_many.{tbl}
+----
+2003	2003999	5998	2002
+
+query IT
+SELECT id, val FROM s.pt_many.{tbl} WHERE id IN (0, 9, 10, 999, 1000, 1999, 5000) ORDER BY id
+----
+0	val_0
+9	val_9
+10	val_10
+999	val_999
+1000	val_1000
+1999	val_1999
+5000	value
+
+query II
+SELECT count(*), sum(id) FROM s.pt_many.{tbl} WHERE id >= 995 AND id < 1015
+----
+20	20090
+
+query II
+SELECT count(*), sum(id) FROM s.pt_many.{tbl} WHERE grp = 3 AND val LIKE 'val_1%'
+----
+160	216920
+
+query II
+SELECT id // 500, count(*) FROM s.pt_many.{tbl} WHERE id >= 0 GROUP BY ALL ORDER BY ALL
+----
+0	500
+1	500
+2	500
+3	500
+10	1
+
+query II
+SELECT count(*), sum(t.id) FROM s.pt_many.{tbl} t JOIN loc ON t.id = loc.id
+----
+286	285285
+
+query IT
+SELECT id, val FROM s.pt_many.{tbl} ORDER BY id DESC NULLS LAST LIMIT 3
+----
+5000	value
+1999	val_1999
+1998	val_1998
+
+query I
+SELECT count(*) FROM s.pt_many.{tbl} a JOIN s.pt_many.{tbl} b ON a.id = b.id + 10
+----
+1991
+
+# the second insert of the same rows
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_many.{tbl} SELECT * FROM s.pt_many.{tbl} WHERE id BETWEEN 0 AND 1999
+----
+2000
+
+query II
+SELECT count(*), count(DISTINCT id) FROM s.pt_many.{tbl}
+----
+4003	2002
+
+statement ok
+ROLLBACK
+
+endloop
+
+# each partition has its rows
+query III
+SELECT count(*), min(cnt), max(cnt) FROM postgres_query('s', 'SELECT tableoid, count(*) AS cnt FROM pt_many.t_range WHERE id BETWEEN 0 AND 1999 GROUP BY tableoid')
+----
+200	10	10
+
+query I
+SELECT id FROM s.pt_many.t_range_def ORDER BY id
+----
+-1
+5000
+NULL
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT tableoid, count(*) AS cnt FROM pt_many.t_hash GROUP BY tableoid')
+----
+64
+
+query II
+SELECT count(*), sum(id) FROM s.pt_many.t_range_p0
+----
+10	45
+
+query II
+SELECT count(*), sum(id) FROM s.pt_many.t_range_p199
+----
+10	19945
+
+query II
+SELECT count(*), sum(id) FROM (
+	SELECT * FROM s.pt_many.t_range_p10 UNION ALL SELECT * FROM s.pt_many.t_range_p11 UNION ALL
+	SELECT * FROM s.pt_many.t_range_p12 UNION ALL SELECT * FROM s.pt_many.t_range_p100)
+----
+40	13480
+
+query II
+SELECT count(*), sum(a.id + b.id) FROM s.pt_many.t_range_p42 a JOIN s.pt_many.t_range_p43 b ON a.id + 10 = b.id
+----
+10	8590
+
+# a partition as the target
+query I
+INSERT INTO s.pt_many.t_range_p42 VALUES (425, 0, 'direct')
+----
+1
+
+statement error
+INSERT INTO s.pt_many.t_range_p42 VALUES (435, 0, 'direct')
+----
+violates partition constraint
+
+query I
+DELETE FROM s.pt_many.t_range_p42 WHERE val = 'direct'
+----
+1
+
+query I
+SELECT count(*) FROM s.pt_many.t_range_p42
+----
+10
+
+foreach tbl t_plain t_range t_hash
+
+statement ok
+DELETE FROM s.pt_many.{tbl}
+
+query I
+SELECT count(*) FROM s.pt_many.{tbl}
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+# statements that are run by Postgres
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_hash
+
+query I
+INSERT INTO s.pt_many.{tbl} SELECT i, i % 7, 'val_' || i FROM range(2000) t(i)
+----
+2000
+
+query I
+UPDATE s.pt_many.{tbl} SET val = 'updated' WHERE grp = 3
+----
+286
+
+query I
+UPDATE s.pt_many.{tbl} SET val = 'updated twice' WHERE id % 100 = 3 AND val = 'updated'
+----
+3
+
+# every row moves to another partition
+query I
+UPDATE s.pt_many.{tbl} SET id = id + 10
+----
+2000
+
+query I
+DELETE FROM s.pt_many.{tbl} WHERE id % 10 = 9
+----
+200
+
+query I
+DELETE FROM s.pt_many.{tbl} WHERE id IN (SELECT id + 5 FROM s.pt_many.{tbl} WHERE grp = 0)
+----
+228
+
+query IIII
+SELECT count(*), sum(id), sum(grp), count(*) FILTER (WHERE val LIKE 'updated%') FROM s.pt_many.{tbl}
+----
+1572	1586148	4255	258
+
+query IT
+SELECT id, val FROM s.pt_many.{tbl} WHERE val = 'updated twice' ORDER BY id
+----
+13	updated twice
+713	updated twice
+1413	updated twice
+
+endloop
+
+# the rows that have left the last partition
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_many.t_range_def
+----
+8	2000	2008
+
+query I
+SELECT count(*) FROM s.pt_many.t_range_p0
+----
+0
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_many.t_range_p1
+----
+8	10	18
+
+statement ok
+DETACH s
+
+# the catalog cache is checked in each statement: partitions are created and dropped by another connection
+# (see partition_catalog_cache.test for the cache without the check)
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_many'
+----
+268
+
+query I
+SELECT count(*) FROM s.pt_many.t_range
+----
+1572
+
+statement ok
+CALL postgres_execute('pg', $$
+ALTER TABLE pt_many.t_range DETACH PARTITION pt_many.t_range_def;
+DROP TABLE pt_many.t_range_def;
+CREATE TABLE pt_many.t_range_p200 PARTITION OF pt_many.t_range FOR VALUES FROM (2000) TO (2010);
+INSERT INTO pt_many.t_range VALUES (2005, 0, 'new partition');
+DROP TABLE pt_many.t_range_p7;
+$$, prepare = false)
+
+# the rows of the table are read from its current partitions
+query II
+SELECT count(*), max(id) FROM s.pt_many.t_range
+----
+1558	2005
+
+query I
+INSERT INTO s.pt_many.t_range VALUES (2006, 0, 'new partition')
+----
+1
+
+# the new partition is read by name
+query IT
+SELECT id, val FROM s.pt_many.t_range_p200 ORDER BY id
+----
+2005	new partition
+2006	new partition
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_many'
+----
+267
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_many' AND table_name IN ('t_range_def', 't_range_p7', 't_range_p200')
+----
+1
+
+statement error
+SELECT * FROM s.pt_many.t_range_p7
+----
+does not exist
+
+statement ok
+DETACH s
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = false
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_many CASCADE')

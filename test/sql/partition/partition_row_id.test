@@ -1,0 +1,402 @@
+# name: test/sql/partition/partition_row_id.test
+# description: The row id of the rows of a table with partitions (or inheritance children) is the ctid and the OID of the partition: the tableoid virtual column, and the statements that DuckDB sends for DELETE and UPDATE. The row id of other tables is the ctid
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# the rows 1 and 101 have the same ctid in their partitions, like the rows 1 (t_inh) and 11 (t_inh_1)
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_row_id CASCADE;
+CREATE SCHEMA pt_row_id;
+CREATE TABLE pt_row_id.t_plain AS SELECT i AS id, 'val_' || i AS val FROM generate_series(1, 200) i;
+CREATE TABLE pt_row_id.t_range (id INT, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE pt_row_id.t_range_1 PARTITION OF pt_row_id.t_range FOR VALUES FROM (1) TO (101);
+CREATE TABLE pt_row_id.t_range_2 PARTITION OF pt_row_id.t_range FOR VALUES FROM (101) TO (201);
+INSERT INTO pt_row_id.t_range SELECT * FROM pt_row_id.t_plain;
+CREATE TABLE pt_row_id.t_inh (id INT, val TEXT);
+CREATE TABLE pt_row_id.t_inh_1 () INHERITS (pt_row_id.t_inh);
+INSERT INTO pt_row_id.t_inh SELECT * FROM pt_row_id.t_plain WHERE id <= 10;
+INSERT INTO pt_row_id.t_inh_1 SELECT * FROM pt_row_id.t_plain WHERE id > 10;
+$$, prepare = false)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (1)) t(id)
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# tableoid is the table that stores the row
+query TII
+SELECT relname, count(*), sum(id)
+FROM s.pt_row_id.t_range t
+JOIN postgres_query('pg', 'SELECT oid::BIGINT AS oid, relname::TEXT AS relname FROM pg_class') c ON t.tableoid = c.oid
+GROUP BY ALL ORDER BY ALL
+----
+t_range_1	100	5050
+t_range_2	100	15050
+
+query TII
+SELECT relname, count(*), sum(id)
+FROM s.pt_row_id.t_inh t
+JOIN postgres_query('pg', 'SELECT oid::BIGINT AS oid, relname::TEXT AS relname FROM pg_class') c ON t.tableoid = c.oid
+GROUP BY ALL ORDER BY ALL
+----
+t_inh	10	55
+t_inh_1	190	20045
+
+# a table without partitions and children stores its rows itself: its row id is the ctid, it has no tableoid
+foreach leaf t_plain t_range_2 t_inh_1
+
+statement error
+SELECT tableoid FROM s.pt_row_id.{leaf}
+----
+"tableoid" not found
+
+endloop
+
+query I
+SELECT typeof(tableoid) FROM s.pt_row_id.t_range LIMIT 1
+----
+BIGINT
+
+# a filter on tableoid
+statement ok
+SET VARIABLE partition_oid = (SELECT oid FROM postgres_query('pg', 'SELECT ''pt_row_id.t_range_2''::regclass::oid::BIGINT AS oid'))
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_row_id.t_range WHERE tableoid = getvariable('partition_oid')
+----
+100	101	200
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_row_id.t_range WHERE tableoid <> getvariable('partition_oid') AND id > 50
+----
+50	51	100
+
+query IT
+SELECT id, val FROM s.pt_row_id.t_range WHERE tableoid = getvariable('partition_oid') ORDER BY id LIMIT 2
+----
+101	val_101
+102	val_102
+
+# tableoid is not a column of the table
+query TT
+SELECT * FROM s.pt_row_id.t_range WHERE id = 1
+----
+1	val_1
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_row_id' AND column_name = 'tableoid'
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+# the statements that are sent to Postgres when a DELETE or an UPDATE is run by DuckDB
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+foreach tbl t_plain t_range t_inh
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_row_id.{tbl} AS t USING loc WHERE t.id % 100 = loc.id
+----
+2
+
+query I
+UPDATE s.pt_row_id.{tbl} AS t SET val = 'updated' FROM loc WHERE t.id % 100 = loc.id + 1
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_row_id.{tbl}
+----
+198	19998
+
+query I
+SELECT id FROM s.pt_row_id.{tbl} WHERE val = 'updated' ORDER BY id
+----
+2
+102
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the rows of the 2 partitions are deleted with 2 statements, the rows of the plain table with one
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE regexp_matches(query, '^DELETE FROM "pt_row_id"."?t_range"? WHERE tableoid = ''[0-9]+''::oid AND ctid IN \(''\(0,1\)''\)$')
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE regexp_matches(query, '^DELETE FROM "pt_row_id"."?t_inh"? WHERE tableoid = ''[0-9]+''::oid AND ctid IN \(''\(0,[0-9]+\)''\)$')
+----
+2
+
+# the statement of the plain table is the same as before: the ctid is enough
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE regexp_matches(query, '^DELETE FROM "pt_row_id"."?t_plain"? WHERE ctid IN \(''\(0,[0-9]+\)'',''\(0,[0-9]+\)''\)$')
+----
+1
+
+# no other DELETE is sent: 2 + 2 + 1 statements
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'DELETE FROM "pt_row_id"%'
+----
+5
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'UPDATE "pt_row_id"%' AND query LIKE '%.ctid=__page_id_string::TID AND %.tableoid=%.__table_oid'
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'UPDATE "pt_row_id"%' AND query LIKE '%t_plain%.ctid=__page_id_string::TID'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'UPDATE "pt_row_id"%'
+----
+3
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# the row ids are read with every protocol of the scan
+foreach query_mode AUTO COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+foreach tbl t_plain t_range t_inh
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_row_id.{tbl} AS t USING loc WHERE t.id % 100 = loc.id + 2
+----
+2
+
+query I
+UPDATE s.pt_row_id.{tbl} AS t SET val = 'updated' FROM loc WHERE t.id % 100 = loc.id + 3
+----
+2
+
+query I
+MERGE INTO s.pt_row_id.{tbl} AS t USING (SELECT id + 4 AS id FROM loc UNION ALL SELECT id + 2 FROM loc) src ON t.id = src.id
+WHEN MATCHED THEN DELETE
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, 'merged')
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_row_id.{tbl}
+----
+198	19992
+
+query I
+SELECT id FROM s.pt_row_id.{tbl} WHERE val = 'updated' ORDER BY id
+----
+4
+104
+
+statement ok
+ROLLBACK
+
+endloop
+
+foreach tbl t_range t_inh
+
+query I
+SELECT count(DISTINCT tableoid) FROM s.pt_row_id.{tbl}
+----
+2
+
+endloop
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+DETACH s
+
+# A table gets its first child after it was cached as a table without children: its row id is still the ctid.
+# The row 1 of t_late and the row 11 of t_late_1 have the same ctid
+statement ok
+CALL postgres_execute('pg', 'CREATE TABLE pt_row_id.t_late AS SELECT i AS id, ''val_'' || i AS val FROM generate_series(1, 10) i')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT count(*) FROM s.pt_row_id.t_late
+----
+10
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_row_id.t_late_1 () INHERITS (pt_row_id.t_late);
+INSERT INTO pt_row_id.t_late_1 SELECT i, 'val_' || i FROM generate_series(11, 20) i;
+$$, prepare = false)
+
+# the ctid matches 2 rows: the statement fails, nothing is deleted
+statement error
+DELETE FROM s.pt_row_id.t_late AS t USING loc WHERE t.id = loc.id
+----
+Postgres has changed 2 rows, while 1 rows were selected
+
+statement error
+UPDATE s.pt_row_id.t_late AS t SET val = 'updated' FROM loc WHERE t.id = loc.id
+----
+Postgres has changed 2 rows, while 1 rows were selected
+
+query II
+SELECT count(*), count(*) FILTER (val = 'updated') FROM s.pt_row_id.t_late
+----
+20	0
+
+# the table is loaded again: it has a child, the row id has the OID of the table
+statement ok
+CALL postgres_clear_cache()
+
+query I
+DELETE FROM s.pt_row_id.t_late AS t USING loc WHERE t.id = loc.id
+----
+1
+
+query I
+UPDATE s.pt_row_id.t_late AS t SET val = 'updated' FROM loc WHERE t.id = loc.id + 1
+----
+1
+
+query I
+SELECT id FROM s.pt_row_id.t_late WHERE id IN (1, 11) OR val = 'updated' ORDER BY id
+----
+2
+11
+
+statement ok
+DETACH s
+
+# with the staleness check the table is loaded again when it gets the child
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+CALL postgres_execute('pg', 'CREATE TABLE pt_row_id.t_late2 AS SELECT i AS id, ''val_'' || i AS val FROM generate_series(1, 10) i')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT count(*) FROM s.pt_row_id.t_late2
+----
+10
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_row_id.t_late2_1 () INHERITS (pt_row_id.t_late2);
+INSERT INTO pt_row_id.t_late2_1 SELECT i, 'val_' || i FROM generate_series(11, 20) i;
+$$, prepare = false)
+
+query I
+DELETE FROM s.pt_row_id.t_late2 AS t USING loc WHERE t.id = loc.id
+----
+1
+
+query I
+SELECT id FROM s.pt_row_id.t_late2 WHERE id IN (1, 11) ORDER BY id
+----
+11
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+# information_schema does not tell whether a table has partitions: the row id of every table has the OID of the table
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_inh
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_row_id.{tbl} AS t USING loc WHERE t.id % 100 = loc.id
+----
+2
+
+query I
+UPDATE s.pt_row_id.{tbl} AS t SET val = 'updated' FROM loc WHERE t.id % 100 = loc.id + 1
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_row_id.{tbl}
+----
+198	19998
+
+query I
+SELECT id FROM s.pt_row_id.{tbl} WHERE val = 'updated' ORDER BY id
+----
+2
+102
+
+statement ok
+ROLLBACK
+
+endloop
+
+query II
+SELECT count(*), count(DISTINCT tableoid) FROM s.pt_row_id.t_plain
+----
+200	1
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_row_id CASCADE')

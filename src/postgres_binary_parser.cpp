@@ -46,6 +46,8 @@ bool PostgresBinaryParser::ReadChunk(DataChunk &output, const vector<column_t> &
 				PostgresType ctid_type;
 				ctid_type.info = PostgresTypeAnnotation::CTID;
 				ReadValue(LogicalType::BIGINT, ctid_type, out_vec, output_offset);
+			} else if (col_idx == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
+				ReadValue(LogicalType::BIGINT, PostgresType(), out_vec, output_offset);
 			} else {
 				ReadValue(types[col_idx], postgres_types[col_idx], out_vec, output_offset);
 			}

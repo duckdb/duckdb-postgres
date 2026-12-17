@@ -1,0 +1,389 @@
+# name: test/sql/partition/partition_functions.test
+# description: postgres_query and postgres_execute with partitioned tables (query modes, parameters, pinned connections, temporary partitioned tables), statements of a CONNECT session
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS pt_fn CASCADE;
+CREATE SCHEMA pt_fn;
+CREATE TABLE pt_fn.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_fn.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_fn.t_range_1 PARTITION OF pt_fn.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_fn.t_range_2 PARTITION OF pt_fn.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_fn.t_range_3 PARTITION OF pt_fn.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_fn.t_range_def PARTITION OF pt_fn.t_range DEFAULT;
+CREATE TABLE pt_fn.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_fn.t_list_01 PARTITION OF pt_fn.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_fn.t_list_2 PARTITION OF pt_fn.t_list FOR VALUES IN (2);
+CREATE TABLE pt_fn.t_list_def PARTITION OF pt_fn.t_list DEFAULT;
+CREATE TABLE pt_fn.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_fn.t_hash_0 PARTITION OF pt_fn.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_fn.t_hash_1 PARTITION OF pt_fn.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_fn.t_hash_2 PARTITION OF pt_fn.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_fn.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_fn.t_multi_lo PARTITION OF pt_fn.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_fn.t_multi_lo_012 PARTITION OF pt_fn.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_fn.t_multi_lo_rest PARTITION OF pt_fn.t_multi_lo DEFAULT;
+CREATE TABLE pt_fn.t_multi_hi PARTITION OF pt_fn.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_fn.t_multi_hi_0 PARTITION OF pt_fn.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_fn.t_multi_hi_1 PARTITION OF pt_fn.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_fn.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_fn.t_range SELECT * FROM pt_fn.t_plain;
+INSERT INTO pt_fn.t_list SELECT * FROM pt_fn.t_plain;
+INSERT INTO pt_fn.t_hash SELECT * FROM pt_fn.t_plain;
+INSERT INTO pt_fn.t_multi SELECT * FROM pt_fn.t_plain;
+$$, prepare = false)
+
+# postgres_query
+foreach query_mode AUTO COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+query IIIT
+SELECT * FROM postgres_query('s', 'SELECT count(*), sum(id), sum(grp), sum(amount) FROM pt_fn.{tbl}', query_mode = '{query_mode}')
+----
+300	45150	600	67725.00
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM postgres_query('s', 'SELECT * FROM pt_fn.{tbl}', query_mode = '{query_mode}')
+----
+300	45150	600	67725.00
+
+query IT
+SELECT id, val FROM postgres_query('s', 'SELECT * FROM pt_fn.{tbl} WHERE id BETWEEN 99 AND 102', query_mode = '{query_mode}') ORDER BY id
+----
+99	val_99
+100	val_100
+101	val_101
+102	val_102
+
+# projection and filter on the result
+query TI
+SELECT val, id FROM postgres_query('s', 'SELECT * FROM pt_fn.{tbl}', query_mode = '{query_mode}') WHERE id IN (150, 151) ORDER BY id
+----
+val_150	150
+val_151	151
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT * FROM pt_fn.{tbl} ORDER BY id LIMIT 7', query_mode = '{query_mode}')
+----
+7
+
+# parameters (not supported with the COPY query modes, also for plain tables)
+query IIT
+SELECT * FROM postgres_query('s', 'SELECT id, grp, val FROM pt_fn.{tbl} WHERE id = $1 OR val = $2 ORDER BY id', params = row(100, 'val_201'))
+----
+100	0	val_100
+201	1	val_201
+
+endloop
+
+# the partition of every row
+query TI
+SELECT * FROM postgres_query('s', 'SELECT tableoid::regclass::text AS part, count(*) FROM pt_fn.t_range GROUP BY 1 ORDER BY 1', query_mode = '{query_mode}')
+----
+pt_fn.t_range_1	100
+pt_fn.t_range_2	100
+pt_fn.t_range_3	100
+
+endloop
+
+# a prepared statement
+statement ok
+PREPARE q AS SELECT count(*), sum(id) FROM postgres_query('s', 'SELECT * FROM pt_fn.t_multi WHERE id < $1', params = row(?::INTEGER))
+
+query II
+EXECUTE q(151)
+----
+150	11325
+
+query II
+EXECUTE q(1000)
+----
+300	45150
+
+statement ok
+DEALLOCATE q
+
+# the partitions that Postgres reads for a filter on the partition key
+query I
+SELECT count(*) FROM postgres_query('s', 'EXPLAIN (COSTS OFF) SELECT * FROM pt_fn.t_range WHERE id = 150', query_mode = 'PLAIN_QUERY_TEXT') t(line) WHERE line LIKE '%t_range_2%'
+----
+1
+
+query I
+SELECT count(*) FROM postgres_query('s', 'EXPLAIN (COSTS OFF) SELECT * FROM pt_fn.t_range WHERE id = 150', query_mode = 'PLAIN_QUERY_TEXT') t(line) WHERE line LIKE '%t_range_1%' OR line LIKE '%t_range_3%' OR line LIKE '%t_range_def%'
+----
+0
+
+# postgres_execute: DML
+query I
+CALL postgres_execute('s', 'INSERT INTO pt_fn.t_range VALUES (301, 1, ''executed'', 0), (150000, 1, ''executed'', 0)')
+----
+2
+
+query I
+CALL postgres_execute('s', 'UPDATE pt_fn.t_range SET amount = 1 WHERE id IN (5, 105, 205)')
+----
+3
+
+query I
+CALL postgres_execute('s', 'DELETE FROM pt_fn.t_range WHERE id = $1', params = row(6))
+----
+1
+
+query IIT
+SELECT count(*), sum(id), sum(amount) FROM s.pt_fn.t_range
+----
+301	195445	67246.50
+
+query I
+SELECT id FROM s.pt_fn.t_range_def ORDER BY id
+----
+301
+150000
+
+# postgres_execute: partitions are created, detached and attached
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE pt_fn.t_range_4 PARTITION OF pt_fn.t_range FOR VALUES FROM (1000) TO (2000)')
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE pt_fn.t_range DETACH PARTITION pt_fn.t_range_3')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+INSERT INTO s.pt_fn.t_range VALUES (1500, 0, 'new partition', 0)
+----
+1
+
+query IT
+SELECT id, val FROM s.pt_fn.t_range_4
+----
+1500	new partition
+
+query II
+SELECT count(*), sum(id) FROM s.pt_fn.t_range
+----
+202	171895
+
+query II
+SELECT count(*), sum(id) FROM s.pt_fn.t_range_3
+----
+100	25050
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE pt_fn.t_range ATTACH PARTITION pt_fn.t_range_3 FOR VALUES FROM (201) TO (301)')
+
+query II
+SELECT count(*), sum(id) FROM s.pt_fn.t_range
+----
+302	196945
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE pt_fn.t_range_1')
+
+query II
+SELECT count(*), min(id) FROM s.pt_fn.t_range
+----
+203	101
+
+# in a transaction of DuckDB
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE pt_fn.t_range')
+
+query I
+SELECT count(*) FROM s.pt_fn.t_range
+----
+0
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT * FROM pt_fn.t_range_2')
+----
+0
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM s.pt_fn.t_range
+----
+203
+
+# a temporary partitioned table in a transaction
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', $$
+CREATE TEMPORARY TABLE pt_fn_temp (id INT, val TEXT) PARTITION BY RANGE (id);
+CREATE TEMPORARY TABLE pt_fn_temp_1 PARTITION OF pt_fn_temp FOR VALUES FROM (0) TO (10);
+CREATE TEMPORARY TABLE pt_fn_temp_2 PARTITION OF pt_fn_temp FOR VALUES FROM (10) TO (20);
+INSERT INTO pt_fn_temp VALUES (1, 'one'), (11, 'eleven');
+$$, prepare = false)
+
+# the temporary schema of the connection may be a new one
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.pg_temp.pt_fn_temp ORDER BY id
+----
+1	one
+11	eleven
+
+query I
+INSERT INTO s.pg_temp.pt_fn_temp VALUES (2, 'two'), (12, 'twelve')
+----
+2
+
+query I
+INSERT INTO s.pg_temp.pt_fn_temp SELECT i, 'range' FROM range(3, 5) t(i)
+----
+2
+
+query IT
+SELECT * FROM s.pg_temp.pt_fn_temp_1 ORDER BY id
+----
+1	one
+2	two
+3	range
+4	range
+
+query II
+SELECT count(*), sum(id) FROM s.pg_temp.pt_fn_temp
+----
+6	33
+
+statement ok
+ROLLBACK
+
+# a temporary partitioned table of a pinned connection
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL postgres_execute('s', $$
+CREATE TEMPORARY TABLE pt_fn_pinned (id INT, val TEXT) PARTITION BY LIST (val);
+CREATE TEMPORARY TABLE pt_fn_pinned_a PARTITION OF pt_fn_pinned FOR VALUES IN ('a');
+CREATE TEMPORARY TABLE pt_fn_pinned_def PARTITION OF pt_fn_pinned DEFAULT;
+$$, prepare = false, connection = getvariable('conn'))
+
+query I
+CALL postgres_execute('s', 'INSERT INTO pt_fn_pinned VALUES (1, ''a''), (2, ''b''), (3, NULL)', connection = getvariable('conn'))
+----
+3
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT * FROM pt_fn_pinned ORDER BY id', connection = getvariable('conn'))
+----
+1	a
+2	b
+3	NULL
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT id FROM pt_fn_pinned_def ORDER BY id', connection = getvariable('conn'))
+----
+2
+3
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+statement ok
+DETACH s
+
+# CONNECT: the statements are executed in Postgres as they are written
+statement ok
+CONNECT 'dbname=postgresscanner' (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE pt_fn.connected (id INT, val TEXT) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE pt_fn.connected_1 PARTITION OF pt_fn.connected FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pt_fn.connected_def PARTITION OF pt_fn.connected DEFAULT
+
+query I
+INSERT INTO pt_fn.connected SELECT i, 'v' || i FROM generate_series(1, 20) i
+----
+20
+
+query TI
+SELECT tableoid::regclass::text, count(*) FROM pt_fn.connected GROUP BY 1 ORDER BY 1
+----
+pt_fn.connected_1	9
+pt_fn.connected_def	11
+
+query I
+UPDATE pt_fn.connected SET id = id + 100 WHERE id < 3
+----
+2
+
+query I
+DELETE FROM pt_fn.connected WHERE id BETWEEN 5 AND 15
+----
+11
+
+query IT
+SELECT id, val FROM pt_fn.connected_1 ORDER BY id
+----
+3	v3
+4	v4
+
+query II
+SELECT count(*)::INT, sum(id)::INT FROM pt_fn.connected
+----
+9	300
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE pt_fn.connected DETACH PARTITION pt_fn.connected_1
+
+query I
+SELECT count(*)::INT FROM pt_fn.connected
+----
+7
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*)::INT FROM pt_fn.connected
+----
+9
+
+query II
+SELECT count(*)::INT, sum(id)::INT FROM pt_fn.t_multi
+----
+300	45150
+
+statement ok
+DISCONNECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the tables of the CONNECT session
+query II
+SELECT count(*), sum(id) FROM s.pt_fn.connected
+----
+9	300
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA pt_fn CASCADE')

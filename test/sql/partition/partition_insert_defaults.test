@@ -1,0 +1,362 @@
+# name: test/sql/partition/partition_insert_defaults.test
+# description: Column defaults, sequences, generated columns and constraint violations of partitioned tables: rows inserted without a value get the default of Postgres, rows that fit no partition or violate a constraint are rejected and nothing is written
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# with the remote pushdown INSERT ... VALUES is executed in Postgres, the rows of DuckDB queries are written with COPY
+foreach pushdown true false
+
+# t_def_2 has defaults of its own: they are used for the rows that are inserted into the partition directly
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_defaults CASCADE;
+CREATE SCHEMA pt_defaults;
+CREATE SEQUENCE pt_defaults.seq START 100;
+CREATE TABLE pt_defaults.t_plain (
+    id INT NOT NULL,
+    seq INT DEFAULT nextval('pt_defaults.seq'),
+    label TEXT DEFAULT 'dflt',
+    amount NUMERIC(10,2) DEFAULT 9.99,
+    doubled INT GENERATED ALWAYS AS (id * 2) STORED,
+    note TEXT
+);
+CREATE TABLE pt_defaults.t_def (
+    id INT NOT NULL,
+    seq INT DEFAULT nextval('pt_defaults.seq'),
+    label TEXT DEFAULT 'dflt',
+    amount NUMERIC(10,2) DEFAULT 9.99,
+    doubled INT GENERATED ALWAYS AS (id * 2) STORED,
+    note TEXT
+) PARTITION BY RANGE (id);
+CREATE TABLE pt_defaults.t_def_1 PARTITION OF pt_defaults.t_def FOR VALUES FROM (0) TO (1000);
+CREATE TABLE pt_defaults.t_def_2 PARTITION OF pt_defaults.t_def FOR VALUES FROM (1000) TO (2000);
+ALTER TABLE pt_defaults.t_def_2 ALTER COLUMN label SET DEFAULT 'partition dflt';
+ALTER TABLE pt_defaults.t_def_2 ALTER COLUMN note SET DEFAULT 'partition note';
+$$, prepare = false)
+
+# constraints: NOT NULL, CHECK, a primary key, a unique index, a foreign key, a partition with a constraint of its own
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_defaults.ref (code TEXT PRIMARY KEY);
+INSERT INTO pt_defaults.ref VALUES ('a'), ('b');
+CREATE TABLE pt_defaults.t_con (
+    id INT NOT NULL,
+    code TEXT NOT NULL REFERENCES pt_defaults.ref (code),
+    amount NUMERIC(10,2) CHECK (amount >= 0),
+    PRIMARY KEY (id)
+) PARTITION BY RANGE (id);
+CREATE TABLE pt_defaults.t_con_1 PARTITION OF pt_defaults.t_con FOR VALUES FROM (0) TO (100);
+CREATE TABLE pt_defaults.t_con_2 PARTITION OF pt_defaults.t_con FOR VALUES FROM (100) TO (200);
+ALTER TABLE pt_defaults.t_con_2 ADD CONSTRAINT t_con_2_amount CHECK (amount < 1000);
+INSERT INTO pt_defaults.t_con VALUES (1, 'a', 1), (101, 'b', 2);
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', 'ALTER SEQUENCE pt_defaults.seq RESTART WITH 100')
+
+foreach tbl t_plain t_def
+
+# no value: the defaults of Postgres
+query I
+INSERT INTO s.pt_defaults.{tbl} (id) VALUES (1)
+----
+1
+
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, note) VALUES (2, 'two'), (1002, 'two')
+----
+2
+
+# DEFAULT
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, label, amount) VALUES (3, DEFAULT, DEFAULT), (4, 'given', 1.5)
+----
+2
+
+# rows of a DuckDB query: the columns that are not listed get the defaults
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, note) SELECT i, 'range' FROM range(10, 13) t(i)
+----
+3
+
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, amount, label) SELECT i, i / 4, 'lbl' || i FROM range(1010, 1013) t(i)
+----
+3
+
+# NULL is not a default for the columns without one
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, note) SELECT 20, NULL
+----
+1
+
+# every column that is not generated
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, seq, label, amount, note) VALUES (30, 7, 'all', 0, 'all'), (1030, 8, 'all', 0, 'all')
+----
+2
+
+query I
+INSERT INTO s.pt_defaults.{tbl} (id, seq, label, amount, note) SELECT 31 + i * 1000, 9, 'all', 0, 'all' FROM range(2) t(i)
+----
+2
+
+# a generated column cannot be written
+statement error
+INSERT INTO s.pt_defaults.{tbl} (id, doubled) VALUES (40, 1)
+----
+generated column
+
+statement error
+INSERT INTO s.pt_defaults.{tbl} (id, doubled) SELECT 40, 1 FROM range(1)
+----
+generated column
+
+query ITTIT
+SELECT id, label, amount, doubled, note FROM s.pt_defaults.{tbl} ORDER BY id
+----
+1	dflt	9.99	2	NULL
+2	dflt	9.99	4	two
+3	dflt	9.99	6	NULL
+4	given	1.50	8	NULL
+10	dflt	9.99	20	range
+11	dflt	9.99	22	range
+12	dflt	9.99	24	range
+20	dflt	9.99	40	NULL
+30	all	0.00	60	all
+31	all	0.00	62	all
+1002	dflt	9.99	2004	two
+1010	lbl1010	252.50	2020	NULL
+1011	lbl1011	252.75	2022	NULL
+1012	lbl1012	253.00	2024	NULL
+1030	all	0.00	2060	all
+1031	all	0.00	2062	all
+
+# the sequence: a value for every row that had none
+query III
+SELECT count(*), count(DISTINCT seq), count(*) FILTER (WHERE seq >= 100) FROM s.pt_defaults.{tbl} WHERE id NOT IN (30, 31, 1030, 1031)
+----
+12	12	12
+
+query I
+SELECT seq FROM s.pt_defaults.{tbl} WHERE id IN (30, 31, 1030, 1031) ORDER BY id
+----
+7
+9
+8
+9
+
+endloop
+
+# the same rows as in the plain table
+query I
+SELECT count(*) FROM (SELECT id, label, amount, doubled, note FROM s.pt_defaults.t_def EXCEPT SELECT id, label, amount, doubled, note FROM s.pt_defaults.t_plain)
+----
+0
+
+# rows inserted into a partition get the defaults of the partition
+query I
+INSERT INTO s.pt_defaults.t_def_2 (id) VALUES (1500)
+----
+1
+
+query I
+INSERT INTO s.pt_defaults.t_def_2 (id, amount) SELECT i, 1 FROM range(1501, 1503) t(i)
+----
+2
+
+query I
+INSERT INTO s.pt_defaults.t_def_1 (id) SELECT 500
+----
+1
+
+query ITTIT
+SELECT id, label, amount, doubled, note FROM s.pt_defaults.t_def WHERE id IN (500, 1500, 1501, 1502) ORDER BY id
+----
+500	dflt	9.99	1000	NULL
+1500	partition dflt	9.99	3000	partition note
+1501	partition dflt	1.00	3002	partition note
+1502	partition dflt	1.00	3004	partition note
+
+# rows inserted into the partitioned table get its defaults, also in the partition that has other ones
+query I
+INSERT INTO s.pt_defaults.t_def (id) VALUES (1600)
+----
+1
+
+query I
+INSERT INTO s.pt_defaults.t_def (id) SELECT 1601
+----
+1
+
+query ITT
+SELECT id, label, note FROM s.pt_defaults.t_def_2 WHERE id >= 1600 ORDER BY id
+----
+1600	dflt	NULL
+1601	dflt	NULL
+
+# no partition for the row
+statement error
+INSERT INTO s.pt_defaults.t_def (id) VALUES (5000)
+----
+no partition of relation "t_def" found for row
+
+statement error
+INSERT INTO s.pt_defaults.t_def (id) SELECT 5000
+----
+no partition of relation "t_def" found for row
+
+# nothing is written when one of the rows has no partition
+statement error
+INSERT INTO s.pt_defaults.t_def (id, note) VALUES (700, 'not written'), (5000, 'not written')
+----
+no partition of relation "t_def" found for row
+
+statement error
+INSERT INTO s.pt_defaults.t_def (id, note) SELECT CASE WHEN i = 2999 THEN 5000 ELSE i % 2000 END, 'not written' FROM range(3000) t(i)
+----
+no partition of relation "t_def" found for row
+
+query I
+SELECT count(*) FROM s.pt_defaults.t_def WHERE note = 'not written'
+----
+0
+
+# a row that does not belong to the partition it is inserted into
+statement error
+INSERT INTO s.pt_defaults.t_def_1 (id) VALUES (1700)
+----
+violates partition constraint
+
+statement error
+INSERT INTO s.pt_defaults.t_def_1 (id) SELECT 1700
+----
+violates partition constraint
+
+# the connection is usable after the errors
+query I
+SELECT count(*) FROM s.pt_defaults.t_def
+----
+22
+
+# a failed statement in a transaction: the transaction is rolled back
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_defaults.t_def (id, note) VALUES (800, 'transaction')
+----
+1
+
+statement error
+INSERT INTO s.pt_defaults.t_def (id, note) SELECT 5000, 'transaction'
+----
+no partition of relation "t_def" found for row
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), count(*) FILTER (WHERE note = 'transaction') FROM s.pt_defaults.t_def
+----
+22	0
+
+# NOT NULL
+statement error
+INSERT INTO s.pt_defaults.t_con VALUES (2, NULL, 1)
+----
+<REGEX>:.*(NOT NULL constraint failed|violates not-null constraint).*
+
+statement error
+INSERT INTO s.pt_defaults.t_con SELECT 3, NULL, 1
+----
+<REGEX>:.*(NOT NULL constraint failed|violates not-null constraint).*
+
+# CHECK of the partitioned table
+statement error
+INSERT INTO s.pt_defaults.t_con VALUES (2, 'a', -1)
+----
+violates check constraint
+
+statement error
+INSERT INTO s.pt_defaults.t_con SELECT 102, 'a', -1
+----
+violates check constraint
+
+# CHECK of a partition
+statement error
+INSERT INTO s.pt_defaults.t_con SELECT 102, 'a', 5000
+----
+violates check constraint "t_con_2_amount"
+
+query I
+INSERT INTO s.pt_defaults.t_con SELECT 2, 'a', 5000
+----
+1
+
+# primary key
+statement error
+INSERT INTO s.pt_defaults.t_con VALUES (1, 'a', 1)
+----
+duplicate key value violates unique constraint
+
+statement error
+INSERT INTO s.pt_defaults.t_con SELECT i, 'a', 1 FROM range(100, 110) t(i)
+----
+duplicate key value violates unique constraint
+
+# foreign key
+statement error
+INSERT INTO s.pt_defaults.t_con VALUES (3, 'missing', 1)
+----
+violates foreign key constraint
+
+statement error
+INSERT INTO s.pt_defaults.t_con SELECT 103, 'missing', 1
+----
+violates foreign key constraint
+
+# an UPDATE that moves a row to a partition where its key exists, to a key that has no partition
+statement error
+UPDATE s.pt_defaults.t_con SET id = 101 WHERE id = 1
+----
+duplicate key value violates unique constraint
+
+statement error
+UPDATE s.pt_defaults.t_con SET id = 5000 WHERE id = 2
+----
+no partition of relation "t_con" found for row
+
+query ITT
+SELECT * FROM s.pt_defaults.t_con ORDER BY id
+----
+1	a	1.00
+2	a	5000.00
+101	b	2.00
+
+query TT
+SELECT constraint_type, constraint_column_names FROM duckdb_constraints() WHERE database_name = 's' AND schema_name = 'pt_defaults' AND table_name = 't_con' ORDER BY ALL
+----
+NOT NULL	[code]
+NOT NULL	[id]
+PRIMARY KEY	[id]
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_defaults CASCADE')

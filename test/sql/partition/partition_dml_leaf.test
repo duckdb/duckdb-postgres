@@ -1,0 +1,225 @@
+# name: test/sql/partition/partition_dml_leaf.test
+# description: UPDATE, DELETE and MERGE INTO with a leaf partition as the target, executed by DuckDB (the rows are addressed by row id: the ctid, a leaf partition stores its rows itself) and in Postgres
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (10), (110)) t(id)
+
+statement ok
+CREATE TABLE loc_all AS SELECT i AS id FROM range(1, 301) t(i)
+
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES (105, 0, 'm105', 1.00), (150, 0, 'm150', 2.00)) t(id, grp, val, amount)
+
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_dml_leaf CASCADE;
+CREATE SCHEMA pt_dml_leaf;
+CREATE TABLE pt_dml_leaf.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_dml_leaf.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_dml_leaf.t_range_1 PARTITION OF pt_dml_leaf.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_dml_leaf.t_range_2 PARTITION OF pt_dml_leaf.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_dml_leaf.t_range_3 PARTITION OF pt_dml_leaf.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_dml_leaf.t_range_def PARTITION OF pt_dml_leaf.t_range DEFAULT;
+CREATE TABLE pt_dml_leaf.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_dml_leaf.t_list_01 PARTITION OF pt_dml_leaf.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_dml_leaf.t_list_2 PARTITION OF pt_dml_leaf.t_list FOR VALUES IN (2);
+CREATE TABLE pt_dml_leaf.t_list_def PARTITION OF pt_dml_leaf.t_list DEFAULT;
+CREATE TABLE pt_dml_leaf.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_dml_leaf.t_hash_0 PARTITION OF pt_dml_leaf.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_dml_leaf.t_hash_1 PARTITION OF pt_dml_leaf.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_dml_leaf.t_hash_2 PARTITION OF pt_dml_leaf.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_dml_leaf.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_dml_leaf.t_multi_lo PARTITION OF pt_dml_leaf.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_dml_leaf.t_multi_lo_012 PARTITION OF pt_dml_leaf.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_dml_leaf.t_multi_lo_rest PARTITION OF pt_dml_leaf.t_multi_lo DEFAULT;
+CREATE TABLE pt_dml_leaf.t_multi_hi PARTITION OF pt_dml_leaf.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_dml_leaf.t_multi_hi_0 PARTITION OF pt_dml_leaf.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_dml_leaf.t_multi_hi_1 PARTITION OF pt_dml_leaf.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_dml_leaf.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_dml_leaf.t_range SELECT * FROM pt_dml_leaf.t_plain;
+INSERT INTO pt_dml_leaf.t_list SELECT * FROM pt_dml_leaf.t_plain;
+INSERT INTO pt_dml_leaf.t_hash SELECT * FROM pt_dml_leaf.t_plain;
+INSERT INTO pt_dml_leaf.t_multi SELECT * FROM pt_dml_leaf.t_plain;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# DELETE
+query I
+DELETE FROM s.pt_dml_leaf.t_range_2 AS t USING loc WHERE t.id = loc.id
+----
+1
+
+query I
+DELETE FROM s.pt_dml_leaf.t_range_2 WHERE id = 105
+----
+1
+
+query I
+DELETE FROM s.pt_dml_leaf.t_range_2 WHERE id IN (SELECT id + 5 FROM loc)
+----
+1
+
+query II
+SELECT count(*), sum(id) FROM s.pt_dml_leaf.t_range
+----
+297	44820
+
+query I
+SELECT id FROM s.pt_dml_leaf.t_range WHERE id % 100 IN (5, 10, 15) ORDER BY id
+----
+5
+10
+15
+205
+210
+215
+
+# UPDATE
+query I
+UPDATE s.pt_dml_leaf.t_range_2 AS t SET val = 'joined', amount = 0 FROM loc WHERE t.id = loc.id + 1
+----
+1
+
+query I
+UPDATE s.pt_dml_leaf.t_range_2 SET val = upper(val) WHERE id IN (20, 120, 121)
+----
+2
+
+query I
+UPDATE s.pt_dml_leaf.t_range_2 AS t SET val = concat('row_', t.id) FROM loc_all WHERE t.id = loc_all.id AND t.id > 190
+----
+10
+
+query ITT
+SELECT id, val, amount FROM s.pt_dml_leaf.t_range WHERE val NOT LIKE 'val_%' ORDER BY id
+----
+111	joined	0.00
+120	VAL_120	180.00
+121	VAL_121	181.50
+191	row_191	286.50
+192	row_192	288.00
+193	row_193	289.50
+194	row_194	291.00
+195	row_195	292.50
+196	row_196	294.00
+197	row_197	295.50
+198	row_198	297.00
+199	row_199	298.50
+200	row_200	300.00
+
+# a row cannot be moved out of its partition
+statement error
+UPDATE s.pt_dml_leaf.t_range_2 AS t SET id = t.id + 1000 FROM loc WHERE t.id = loc.id + 2
+----
+violates partition constraint
+
+statement error
+UPDATE s.pt_dml_leaf.t_range_2 SET id = 5 WHERE id = 113
+----
+violates partition constraint
+
+query I
+SELECT id FROM s.pt_dml_leaf.t_range WHERE id IN (5, 112, 113, 1112) ORDER BY id
+----
+5
+112
+113
+
+# MERGE INTO: 105 is inserted, 150 is updated
+query I
+MERGE INTO s.pt_dml_leaf.t_range_2 AS t USING src ON t.id = src.id
+WHEN MATCHED THEN UPDATE SET val = src.val
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.grp, src.val, src.amount)
+----
+2
+
+query ITT
+SELECT id, val, amount FROM s.pt_dml_leaf.t_range WHERE val LIKE 'm%' ORDER BY id
+----
+105	m105	1.00
+150	m150	225.00
+
+query I
+MERGE INTO s.pt_dml_leaf.t_range_2 AS t USING src ON t.id = src.id + 1
+WHEN MATCHED THEN DELETE
+----
+2
+
+query II
+SELECT count(*), sum(id) FROM s.pt_dml_leaf.t_range
+----
+296	44668
+
+# the rows of the other partitions are not changed
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_dml_leaf.t_range WHERE id NOT BETWEEN 101 AND 200 EXCEPT SELECT * FROM s.pt_dml_leaf.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM s.pt_dml_leaf.t_range WHERE id NOT BETWEEN 101 AND 200
+----
+200
+
+# all the rows of a hash partition
+query I
+SELECT (SELECT count(*) FROM s.pt_dml_leaf.t_hash_0) + (SELECT count(*) FROM s.pt_dml_leaf.t_hash_2) < 300
+----
+true
+
+statement ok
+DELETE FROM s.pt_dml_leaf.t_hash_1 WHERE id IN (SELECT id FROM loc_all)
+
+query I
+SELECT count(*) FROM s.pt_dml_leaf.t_hash_1
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM s.pt_dml_leaf.t_hash_0) + (SELECT count(*) FROM s.pt_dml_leaf.t_hash_2) = (SELECT count(*) FROM s.pt_dml_leaf.t_hash)
+----
+true
+
+# a leaf partition of a partition
+query I
+UPDATE s.pt_dml_leaf.t_multi_lo_rest AS t SET amount = 0 FROM loc_all WHERE t.id = loc_all.id
+----
+60
+
+query IIII
+SELECT count(*), min(id), max(id), count(*) FILTER (WHERE grp IN (3, 4)) FROM s.pt_dml_leaf.t_multi WHERE amount = 0
+----
+60	3	149	60
+
+query I
+DELETE FROM s.pt_dml_leaf.t_multi_hi_0 AS t USING loc_all WHERE t.id = loc_all.id AND t.id > 250
+----
+<REGEX>:\d+
+
+query I
+SELECT (SELECT count(*) FROM s.pt_dml_leaf.t_multi_hi_0 WHERE id > 250) = 0 AND (SELECT count(*) FROM s.pt_dml_leaf.t_multi WHERE id <= 250) = 250 AND (SELECT count(*) FROM s.pt_dml_leaf.t_multi WHERE id > 250) = (SELECT count(*) FROM s.pt_dml_leaf.t_multi_hi_1 WHERE id > 250)
+----
+true
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_dml_leaf CASCADE')

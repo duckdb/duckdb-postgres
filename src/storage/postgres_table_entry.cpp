@@ -43,6 +43,7 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 		                        columns.LogicalColumnCount(), postgres_types.size(), column_defaults.size());
 	}
 	approx_num_pages.store(info.approx_num_pages, std::memory_order_release);
+	has_children = info.has_children;
 }
 
 const ColumnList &PostgresTableEntry::GetColumns() const {
@@ -89,6 +90,41 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 		function.pushdown_expression = PostgresFilterPushdown::CanPushExpressionDown;
 	}
 	return function;
+}
+
+bool PostgresTableEntry::HasTableOidRowId() const {
+	return has_children &&
+	       catalog.Cast<PostgresCatalog>().GetPostgresVersion().type_v != PostgresInstanceType::REDSHIFT;
+}
+
+void PostgresTableEntry::VerifyAffectedRows(const char *operation, int64_t affected_rows, idx_t row_id_count) const {
+	if (affected_rows < 0 || NumericCast<idx_t>(affected_rows) <= row_id_count) {
+		return;
+	}
+	throw TransactionException(
+	    "%s of the Postgres table \"%s\".\"%s\": Postgres has changed %lld rows, while %llu rows were selected for "
+	    "the statement (a row id has matched more than one row, or a rule of the table has changed other rows). "
+	    "The transaction is aborted, its changes are not committed.",
+	    operation, schema.name.GetIdentifierName(), name.GetIdentifierName(), affected_rows, row_id_count);
+}
+
+virtual_column_map_t PostgresTableEntry::GetVirtualColumns() const {
+	auto virtual_columns = TableCatalogEntry::GetVirtualColumns();
+	if (HasTableOidRowId()) {
+		virtual_columns.insert(
+		    make_pair(POSTGRES_COLUMN_IDENTIFIER_TABLE_OID, TableColumn("tableoid", LogicalType::BIGINT)));
+	}
+	return virtual_columns;
+}
+
+vector<column_t> PostgresTableEntry::GetRowIdColumns() const {
+	// rowid (the ctid) comes first: it is not NULL for the rows of the table, MERGE INTO relies on that.
+	// The rows of a table with partitions (children) are in several tables: their row id has the table OID too
+	vector<column_t> result {COLUMN_IDENTIFIER_ROW_ID};
+	if (HasTableOidRowId()) {
+		result.push_back(POSTGRES_COLUMN_IDENTIFIER_TABLE_OID);
+	}
+	return result;
 }
 
 TableStorageInfo PostgresTableEntry::GetStorageInfo(ClientContext &context) {

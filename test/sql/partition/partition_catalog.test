@@ -1,0 +1,380 @@
+# name: test/sql/partition/partition_catalog.test
+# description: The catalog entries of partitioned tables and partitions: columns, types, constraints, defaults, comments and indexes are the same as the ones of a plain table with the same definition
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_catalog CASCADE;
+CREATE SCHEMA pt_catalog;
+CREATE TABLE pt_catalog.sales_plain (
+    id BIGINT NOT NULL,
+    region VARCHAR(10) NOT NULL,
+    code TEXT NOT NULL,
+    amount NUMERIC(12,2) DEFAULT 0,
+    sold_at TIMESTAMP,
+    tags TEXT[],
+    doubled NUMERIC(14,2) GENERATED ALWAYS AS (amount * 2) STORED,
+    PRIMARY KEY (id, region),
+    UNIQUE (region, code)
+);
+CREATE INDEX sales_plain_amount_idx ON pt_catalog.sales_plain (amount);
+COMMENT ON TABLE pt_catalog.sales_plain IS 'sales comment';
+COMMENT ON COLUMN pt_catalog.sales_plain.amount IS 'amount comment';
+CREATE TABLE pt_catalog.sales (
+    id BIGINT NOT NULL,
+    region VARCHAR(10) NOT NULL,
+    code TEXT NOT NULL,
+    amount NUMERIC(12,2) DEFAULT 0,
+    sold_at TIMESTAMP,
+    tags TEXT[],
+    doubled NUMERIC(14,2) GENERATED ALWAYS AS (amount * 2) STORED,
+    PRIMARY KEY (id, region),
+    UNIQUE (region, code)
+) PARTITION BY LIST (region);
+CREATE TABLE pt_catalog.sales_eu PARTITION OF pt_catalog.sales FOR VALUES IN ('eu');
+CREATE TABLE pt_catalog.sales_us PARTITION OF pt_catalog.sales FOR VALUES IN ('us') PARTITION BY HASH (region);
+CREATE TABLE pt_catalog.sales_us_1 PARTITION OF pt_catalog.sales_us FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_catalog.sales_us_2 PARTITION OF pt_catalog.sales_us FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+CREATE TABLE pt_catalog.sales_other PARTITION OF pt_catalog.sales DEFAULT;
+CREATE INDEX sales_amount_idx ON pt_catalog.sales (amount);
+COMMENT ON TABLE pt_catalog.sales IS 'sales comment';
+COMMENT ON COLUMN pt_catalog.sales.amount IS 'amount comment';
+COMMENT ON TABLE pt_catalog.sales_eu IS 'partition comment';
+INSERT INTO pt_catalog.sales (id, region, code, amount, sold_at, tags) VALUES
+    (1, 'eu', 'a', 10.5, '2024-01-01 10:00:00', ARRAY['x', 'y']), (2, 'us', 'b', 20, NULL, NULL), (1500, 'us', 'c', 30, NULL, '{}'), (3, 'asia', 'd', DEFAULT, NULL, NULL);
+INSERT INTO pt_catalog.sales_plain (id, region, code, amount, sold_at, tags) SELECT id, region, code, amount, sold_at, tags FROM pt_catalog.sales;
+$$, prepare = false)
+
+# a partitioned table with a quoted name and quoted column names
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_catalog."Mixed Case" ("Key Col" INT NOT NULL, "select" TEXT) PARTITION BY RANGE ("Key Col");
+CREATE TABLE pt_catalog."Mixed Case 1" PARTITION OF pt_catalog."Mixed Case" FOR VALUES FROM (0) TO (10);
+CREATE TABLE pt_catalog."Mixed.Case""2" PARTITION OF pt_catalog."Mixed Case" FOR VALUES FROM (10) TO (20);
+INSERT INTO pt_catalog."Mixed Case" VALUES (1, 'one'), (11, 'eleven');
+$$, prepare = false)
+
+# the catalog is read from pg_catalog (the default), from pg_catalog with the staleness check, from information_schema
+foreach catalog_setting pg_use_information_schema_introspection=false pg_staleness_query_enabled=true pg_use_information_schema_introspection=true
+
+statement ok
+SET {catalog_setting}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# partitioned tables and partitions are tables
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_catalog' ORDER BY table_name
+----
+Mixed Case
+Mixed Case 1
+Mixed.Case"2
+sales
+sales_eu
+sales_other
+sales_plain
+sales_us
+sales_us_1
+sales_us_2
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE database_name = 's' AND schema_name = 'pt_catalog'
+----
+0
+
+query TT
+SELECT table_name, table_type FROM information_schema.tables WHERE table_catalog = 's' AND table_schema = 'pt_catalog' AND table_name LIKE 'sales%' ORDER BY table_name
+----
+sales	BASE TABLE
+sales_eu	BASE TABLE
+sales_other	BASE TABLE
+sales_plain	BASE TABLE
+sales_us	BASE TABLE
+sales_us_1	BASE TABLE
+sales_us_2	BASE TABLE
+
+# the columns: the same as the ones of the plain table
+foreach tbl sales sales_eu sales_us sales_us_1 sales_us_2 sales_other
+
+query I
+SELECT count(*) FROM (
+    SELECT column_name, column_index, data_type, is_nullable, column_default FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = '{tbl}'
+    EXCEPT
+    SELECT column_name, column_index, data_type, is_nullable, column_default FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = 'sales_plain')
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = '{tbl}'
+----
+7
+
+query I
+SELECT column_count FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = '{tbl}'
+----
+7
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_staleness_query_enabled
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the columns
+query TTT
+SELECT column_name, data_type, is_nullable FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = 'sales' ORDER BY column_index
+----
+id	BIGINT	false
+region	VARCHAR	false
+code	VARCHAR	false
+amount	DECIMAL(12,2)	true
+sold_at	TIMESTAMP	true
+tags	VARCHAR[]	true
+doubled	DECIMAL(14,2)	true
+
+foreach tbl sales_plain sales sales_eu sales_us sales_us_1 sales_us_2 sales_other
+
+query TTTTTT
+DESCRIBE s.pt_catalog.{tbl}
+----
+id	BIGINT	NO	<REGEX>:(PRI|NULL)	NULL	NULL
+region	VARCHAR	NO	<REGEX>:(PRI|NULL)	NULL	NULL
+code	VARCHAR	NO	<REGEX>:(UNI|NULL)	NULL	NULL
+amount	DECIMAL(12,2)	YES	NULL	NULL	NULL
+sold_at	TIMESTAMP	YES	NULL	NULL	NULL
+tags	VARCHAR[]	YES	NULL	NULL	NULL
+doubled	DECIMAL(14,2)	YES	NULL	NULL	NULL
+
+endloop
+
+# constraints: the same as the ones of the plain table, the partitions have them as well
+foreach tbl sales_plain sales sales_eu sales_us sales_us_1 sales_us_2 sales_other
+
+query TT
+SELECT constraint_type, constraint_column_names FROM duckdb_constraints() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = '{tbl}' ORDER BY ALL
+----
+NOT NULL	[code]
+NOT NULL	[id]
+NOT NULL	[region]
+PRIMARY KEY	[id, region]
+UNIQUE	[region, code]
+
+query I
+SELECT has_primary_key FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name = '{tbl}'
+----
+true
+
+endloop
+
+# comments: the ones of the partitioned table are not the ones of its partitions
+query TT
+SELECT table_name, comment FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name LIKE 'sales%' ORDER BY table_name
+----
+sales	sales comment
+sales_eu	partition comment
+sales_other	NULL
+sales_plain	sales comment
+sales_us	NULL
+sales_us_1	NULL
+sales_us_2	NULL
+
+query TTT
+SELECT table_name, column_name, comment FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND comment IS NOT NULL ORDER BY table_name
+----
+sales	amount	amount comment
+sales_plain	amount	amount comment
+
+# indexes: the index of a partitioned table has an index on every partition
+query TT
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'pt_catalog' ORDER BY table_name, index_name
+----
+sales	sales_amount_idx
+sales	sales_pkey
+sales	sales_region_code_key
+sales_eu	sales_eu_amount_idx
+sales_eu	sales_eu_pkey
+sales_eu	sales_eu_region_code_key
+sales_other	sales_other_amount_idx
+sales_other	sales_other_pkey
+sales_other	sales_other_region_code_key
+sales_plain	sales_plain_amount_idx
+sales_plain	sales_plain_pkey
+sales_plain	sales_plain_region_code_key
+sales_us	sales_us_amount_idx
+sales_us	sales_us_pkey
+sales_us	sales_us_region_code_key
+sales_us_1	sales_us_1_amount_idx
+sales_us_1	sales_us_1_pkey
+sales_us_1	sales_us_1_region_code_key
+sales_us_2	sales_us_2_amount_idx
+sales_us_2	sales_us_2_pkey
+sales_us_2	sales_us_2_region_code_key
+
+query TI
+SELECT table_name, index_count FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_catalog' AND table_name LIKE 'sales%' ORDER BY table_name
+----
+sales	2
+sales_eu	2
+sales_other	2
+sales_plain	2
+sales_us	2
+sales_us_1	2
+sales_us_2	2
+
+# the tables are read with the types of the catalog
+query ITTTTTT
+SELECT * FROM s.pt_catalog.sales ORDER BY id
+----
+1	eu	a	10.50	2024-01-01 10:00:00	[x, y]	21.00
+2	us	b	20.00	NULL	NULL	40.00
+3	asia	d	0.00	NULL	NULL	0.00
+1500	us	c	30.00	NULL	[]	60.00
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_catalog.sales EXCEPT SELECT * FROM s.pt_catalog.sales_plain)
+----
+0
+
+query TTTTTTT
+SELECT typeof(id), typeof(region), typeof(code), typeof(amount), typeof(sold_at), typeof(tags), typeof(doubled) FROM s.pt_catalog.sales_us LIMIT 1
+----
+BIGINT	VARCHAR	VARCHAR	DECIMAL(12,2)	TIMESTAMP	VARCHAR[]	DECIMAL(14,2)
+
+# SHOW TABLES, USE
+statement ok
+USE s.pt_catalog
+
+query I
+SELECT name FROM (SHOW TABLES) WHERE name LIKE 'sales%' OR name LIKE 'Mixed%' ORDER BY name
+----
+Mixed Case
+Mixed Case 1
+Mixed.Case"2
+sales
+sales_eu
+sales_other
+sales_plain
+sales_us
+sales_us_1
+sales_us_2
+
+query II
+SELECT count(*), sum(id) FROM sales
+----
+4	1506
+
+query II
+SELECT count(*), sum(id) FROM sales_us
+----
+2	1502
+
+query I
+SELECT (SELECT count(*) FROM sales_us_1) + (SELECT count(*) FROM sales_us_2)
+----
+2
+
+statement ok
+USE memory
+
+query I
+SELECT count(*) FROM (SHOW ALL TABLES) WHERE database = 's' AND schema = 'pt_catalog'
+----
+10
+
+# quoted names
+query IT
+SELECT * FROM s.pt_catalog."Mixed Case" ORDER BY 1
+----
+1	one
+11	eleven
+
+query IT
+SELECT "Key Col", "select" FROM s.pt_catalog."Mixed.Case""2"
+----
+11	eleven
+
+query I
+INSERT INTO s.pt_catalog."Mixed Case" VALUES (2, 'two'), (12, 'twelve')
+----
+2
+
+query I
+INSERT INTO s.pt_catalog."Mixed Case" SELECT i, 'range' FROM range(3, 5) t(i)
+----
+2
+
+query I
+UPDATE s.pt_catalog."Mixed Case" SET "select" = 'updated' WHERE "Key Col" = 12
+----
+1
+
+query I
+DELETE FROM s.pt_catalog."Mixed Case" WHERE "Key Col" = 1
+----
+1
+
+query IT
+SELECT * FROM s.pt_catalog."Mixed Case" ORDER BY 1
+----
+2	two
+3	range
+4	range
+11	eleven
+12	updated
+
+query I
+SELECT count(*) FROM s.pt_catalog."Mixed Case 1"
+----
+3
+
+# names are looked up case insensitively
+query I
+SELECT count(*) FROM s.pt_catalog."mixed case"
+----
+5
+
+query I
+SELECT count(*) FROM s.PT_CATALOG.SALES_EU
+----
+1
+
+statement ok
+DETACH s
+
+# only the schema of the partitioned table is loaded
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'pt_catalog')
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+----
+10
+
+query II
+SELECT count(*), sum(id) FROM s.sales
+----
+4	1506
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_catalog CASCADE')

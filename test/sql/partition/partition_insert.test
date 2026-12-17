@@ -1,0 +1,371 @@
+# name: test/sql/partition/partition_insert.test
+# description: Rows inserted into partitioned tables (VALUES, INSERT ... SELECT, binary and text COPY, plain inserts, transactions, CREATE TABLE AS) end up in the right partitions, like the rows inserted into a plain table
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the connection that prepares the tables in Postgres
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# with the remote pushdown INSERT ... VALUES and INSERT ... SELECT from Postgres tables are executed in Postgres,
+# the other inserts (and all of them without the remote pushdown) are written with COPY
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_insert CASCADE;
+CREATE SCHEMA pt_insert;
+CREATE TABLE pt_insert.src (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2));
+INSERT INTO pt_insert.src SELECT i, i % 5, 'src_' || i, DATE '2024-05-01' + i, i * 0.5 FROM generate_series(1, 100) i;
+CREATE TABLE pt_insert.t_plain (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2));
+$$, prepare = false)
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_insert.t_range (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_insert.t_range_1 PARTITION OF pt_insert.t_range FOR VALUES FROM (MINVALUE) TO (1001);
+CREATE TABLE pt_insert.t_range_2 PARTITION OF pt_insert.t_range FOR VALUES FROM (1001) TO (10001);
+CREATE TABLE pt_insert.t_range_3 PARTITION OF pt_insert.t_range FOR VALUES FROM (10001) TO (30001);
+CREATE TABLE pt_insert.t_range_def PARTITION OF pt_insert.t_range DEFAULT;
+CREATE TABLE pt_insert.t_list (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_insert.t_list_01 PARTITION OF pt_insert.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_insert.t_list_2 PARTITION OF pt_insert.t_list FOR VALUES IN (2);
+CREATE TABLE pt_insert.t_list_3null PARTITION OF pt_insert.t_list FOR VALUES IN (3, NULL);
+CREATE TABLE pt_insert.t_list_def PARTITION OF pt_insert.t_list DEFAULT;
+CREATE TABLE pt_insert.t_hash (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_insert.t_hash_0 PARTITION OF pt_insert.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_insert.t_hash_1 PARTITION OF pt_insert.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_insert.t_hash_2 PARTITION OF pt_insert.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_insert.t_multi (id INT NOT NULL, grp INT, val TEXT, d DATE, amount NUMERIC(10,2)) PARTITION BY RANGE (d);
+CREATE TABLE pt_insert.t_multi_h1 PARTITION OF pt_insert.t_multi FOR VALUES FROM ('2024-01-01') TO ('2024-07-01') PARTITION BY LIST (grp);
+CREATE TABLE pt_insert.t_multi_h1_even PARTITION OF pt_insert.t_multi_h1 FOR VALUES IN (0, 2, 4);
+CREATE TABLE pt_insert.t_multi_h1_rest PARTITION OF pt_insert.t_multi_h1 DEFAULT;
+CREATE TABLE pt_insert.t_multi_h2 PARTITION OF pt_insert.t_multi FOR VALUES FROM ('2024-07-01') TO ('2025-01-01') PARTITION BY HASH (id);
+CREATE TABLE pt_insert.t_multi_h2_0 PARTITION OF pt_insert.t_multi_h2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_insert.t_multi_h2_1 PARTITION OF pt_insert.t_multi_h2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+CREATE TABLE pt_insert.t_multi_def PARTITION OF pt_insert.t_multi DEFAULT;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+# VALUES
+query I
+INSERT INTO s.pt_insert.{tbl} VALUES (1, 1, 'one', DATE '2024-01-02', 1.25), (300, 0, 'three hundred', DATE '2024-10-27', 375.00), (600, NULL, NULL, DATE '2024-08-23', 750.00), (900, 4, 'nine hundred', NULL, NULL)
+----
+4
+
+# some of the columns, in another order
+query I
+INSERT INTO s.pt_insert.{tbl} (val, id) VALUES ('subset', 2)
+----
+1
+
+query I
+INSERT INTO s.pt_insert.{tbl} BY NAME SELECT 3 AS id, 'by name' AS val, 3 AS grp
+----
+1
+
+# rows of a DuckDB query
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT i, CASE WHEN i % 50 = 0 THEN NULL ELSE i % 5 END, 'val_' || i, DATE '2024-01-01' + (i % 365)::INTEGER, i * 1.25 FROM range(1001, 2001) t(i)
+----
+1000
+
+# rows of a Postgres table
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT id + 5000, grp, val, d, amount FROM s.pt_insert.src
+----
+100
+
+# rows of the table itself
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT id + 10000, grp, val, d, amount FROM s.pt_insert.{tbl} WHERE id BETWEEN 1001 AND 1010
+----
+10
+
+# text COPY
+statement ok
+SET pg_use_binary_copy = false
+
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT i, i % 5, 'text_' || i, DATE '2024-03-01' + (i % 300)::INTEGER, 0.5 FROM range(20001, 20101) t(i)
+----
+100
+
+statement ok
+RESET pg_use_binary_copy
+
+# plain INSERT statements
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT i, i % 5, 'plain_' || i, DATE '2024-03-01' + (i % 300)::INTEGER, 0.25 FROM range(30001, 30101) t(i)
+----
+100
+
+statement ok
+RESET pg_use_text_protocol
+
+# a transaction that is rolled back
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT i, i % 5, 'rollback_' || i, DATE '2024-03-01' + (i % 300)::INTEGER, 0.75 FROM range(40001, 40051) t(i)
+----
+50
+
+query I
+INSERT INTO s.pt_insert.{tbl} VALUES (40051, 1, 'rollback', DATE '2024-12-31', 1)
+----
+1
+
+query I
+SELECT count(*) FROM s.pt_insert.{tbl} WHERE id > 40000
+----
+51
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM s.pt_insert.{tbl} WHERE id > 40000
+----
+0
+
+# a transaction that is committed
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_insert.{tbl} VALUES (50001, 2, 'tx', DATE '2024-06-01', 1.00)
+----
+1
+
+query I
+INSERT INTO s.pt_insert.{tbl} SELECT i, i % 5, 'tx_' || i, DATE '2024-03-01' + (i % 300)::INTEGER, 0.75 FROM range(50002, 50011) t(i)
+----
+9
+
+query I
+SELECT count(*) FROM s.pt_insert.{tbl} WHERE id > 50000
+----
+10
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM s.pt_insert.{tbl} WHERE id > 50000
+----
+10
+
+# all the rows are there
+query IIIIIT
+SELECT count(*), sum(id), count(grp), count(val), count(d), sum(amount) FROM s.pt_insert.{tbl}
+----
+1326	7627566	1304	1325	1323	1891927.75
+
+query IITTT
+SELECT * FROM s.pt_insert.{tbl} WHERE id IN (1, 2, 3, 600, 900, 1500, 5050, 11005, 20050, 30050, 50001) ORDER BY id
+----
+1	1	one	2024-01-02	1.25
+2	NULL	subset	NULL	NULL
+3	3	by name	NULL	NULL
+600	NULL	NULL	2024-08-23	750.00
+900	4	nine hundred	NULL	NULL
+1500	NULL	val_1500	2024-02-10	1875.00
+5050	0	src_50	2024-06-20	25.00
+11005	0	val_1005	2024-10-02	1256.25
+20050	0	text_20050	2024-11-06	0.50
+30050	0	plain_30050	2024-04-20	0.25
+50001	2	tx	2024-06-01	1.00
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_insert.{tbl} EXCEPT SELECT * FROM s.pt_insert.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_insert.t_plain EXCEPT SELECT * FROM s.pt_insert.{tbl})
+----
+0
+
+# CREATE TABLE AS from the table: into Postgres and into DuckDB
+statement ok
+CREATE TABLE s.pt_insert.ctas_{tbl} AS SELECT * FROM s.pt_insert.{tbl} WHERE id <= 2000
+
+query II
+SELECT count(*), sum(id) FROM s.pt_insert.ctas_{tbl}
+----
+1006	1502306
+
+statement ok
+CREATE OR REPLACE TABLE loc_{tbl} AS SELECT * FROM s.pt_insert.{tbl}
+
+query II
+SELECT count(*), sum(id) FROM loc_{tbl}
+----
+1326	7627566
+
+endloop
+
+# RANGE: every row is in the partition of its id
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_insert.t_range_1
+----
+6	1	900
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_insert.t_range_2
+----
+1100	1001	5100
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_insert.t_range_3
+----
+110	11001	20100
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_insert.t_range_def
+----
+110	30001	50010
+
+# LIST: every row is in the partition of its grp
+query II
+SELECT grp, count(*) FROM s.pt_insert.t_list_01 GROUP BY grp ORDER BY grp
+----
+0	245
+1	264
+
+query II
+SELECT grp, count(*) FROM s.pt_insert.t_list_2 GROUP BY grp ORDER BY grp
+----
+2	265
+
+query II
+SELECT grp, count(*) FROM s.pt_insert.t_list_3null GROUP BY grp ORDER BY grp NULLS LAST
+----
+3	265
+NULL	22
+
+query II
+SELECT grp, count(*) FROM s.pt_insert.t_list_def GROUP BY grp ORDER BY grp
+----
+4	265
+
+# HASH: every row is in one of the partitions
+query II
+SELECT count(*), count(DISTINCT id) FROM (SELECT id FROM s.pt_insert.t_hash_0 UNION ALL SELECT id FROM s.pt_insert.t_hash_1 UNION ALL SELECT id FROM s.pt_insert.t_hash_2)
+----
+1326	1326
+
+query I
+SELECT count(*) FROM (SELECT count(*) AS cnt FROM s.pt_insert.t_hash_0 UNION ALL SELECT count(*) FROM s.pt_insert.t_hash_1 UNION ALL SELECT count(*) FROM s.pt_insert.t_hash_2) WHERE cnt > 300
+----
+3
+
+# two levels
+query I
+SELECT count(*) FROM s.pt_insert.t_multi_h1 WHERE d < DATE '2024-01-01' OR d >= DATE '2024-07-01' OR d IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM s.pt_insert.t_multi_h2 WHERE d < DATE '2024-07-01' OR d >= DATE '2025-01-01' OR d IS NULL
+----
+0
+
+query I
+SELECT count(*) FROM s.pt_insert.t_multi_def WHERE d IS NOT NULL
+----
+0
+
+query I
+SELECT DISTINCT grp FROM s.pt_insert.t_multi_h1_even ORDER BY grp
+----
+0
+2
+4
+
+query I
+SELECT DISTINCT grp FROM s.pt_insert.t_multi_h1_rest ORDER BY grp NULLS LAST
+----
+1
+3
+NULL
+
+query I
+SELECT (SELECT count(*) FROM s.pt_insert.t_multi_h1_even) + (SELECT count(*) FROM s.pt_insert.t_multi_h1_rest) = (SELECT count(*) FROM s.pt_insert.t_multi_h1)
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM s.pt_insert.t_multi_h2_0) + (SELECT count(*) FROM s.pt_insert.t_multi_h2_1) = (SELECT count(*) FROM s.pt_insert.t_multi_h2)
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM s.pt_insert.t_multi_h1) + (SELECT count(*) FROM s.pt_insert.t_multi_h2) + (SELECT count(*) FROM s.pt_insert.t_multi_def)
+----
+1326
+
+query I
+SELECT count(*) FROM s.pt_insert.t_multi_def
+----
+3
+
+# rows inserted into a partition are rows of the partitioned table
+query I
+INSERT INTO s.pt_insert.t_range_2 VALUES (9000, 1, 'into partition', DATE '2024-01-01', 1)
+----
+1
+
+query I
+INSERT INTO s.pt_insert.t_range_def SELECT i, 2, 'into partition', DATE '2024-01-01', 2 FROM range(60001, 60006) t(i)
+----
+5
+
+query I
+INSERT INTO s.pt_insert.t_multi_h1_even VALUES (70001, 4, 'into leaf', DATE '2024-03-03', 3)
+----
+1
+
+query I
+INSERT INTO s.pt_insert.t_multi_h2 VALUES (70002, 4, 'into middle', DATE '2024-09-09', 4)
+----
+1
+
+query IT
+SELECT id, val FROM s.pt_insert.t_range WHERE val = 'into partition' ORDER BY id
+----
+9000	into partition
+60001	into partition
+60002	into partition
+60003	into partition
+60004	into partition
+60005	into partition
+
+query IT
+SELECT id, val FROM s.pt_insert.t_multi WHERE id > 70000 ORDER BY id
+----
+70001	into leaf
+70002	into middle
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_insert CASCADE')

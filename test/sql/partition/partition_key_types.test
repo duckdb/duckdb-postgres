@@ -1,0 +1,1956 @@
+# name: test/sql/partition/partition_key_types.test
+# description: Partition keys of different types, keys of several columns, expressions as keys: the rows written by DuckDB are in the partition of their key, filters on the key return the rows of the key
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# the rows of a DuckDB table are written with COPY, with and without the remote pushdown
+
+statement ok
+CREATE TABLE loc_date AS SELECT * FROM (VALUES (DATE '2024-01-15', 1), (DATE '2024-02-01', 2), (DATE '2024-02-29', 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_timestamp AS SELECT * FROM (VALUES (TIMESTAMP '2024-01-31 23:59:59.999999', 1), (TIMESTAMP '2024-02-01 00:00:00', 2), (TIMESTAMP '2024-02-15 12:30:00', 3), (TIMESTAMP '2030-01-01 00:00:00', 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_timestamptz AS SELECT * FROM (VALUES (TIMESTAMPTZ '2024-01-31 23:00:00+00', 1), (TIMESTAMPTZ '2024-02-01 00:00:00+00', 2), (TIMESTAMPTZ '2024-02-15 12:30:00+00', 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_smallint AS SELECT * FROM (VALUES (-32768, 1), (0, 2), (999, 3), (32767, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_bigint AS SELECT * FROM (VALUES (-9223372036854775807, 1), (0, 2), (9999999999, 3), (10000000000, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_numeric AS SELECT * FROM (VALUES (99.99, 1), (100.00, 2), (999.99, 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_double AS SELECT * FROM (VALUES (0.5, 1), (1.0, 2), (1.75, 3), (-0.25, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_text_range AS SELECT * FROM (VALUES ('alpha', 1), ('november', 2), ('zulu', 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_text_list AS SELECT * FROM (VALUES ('apple', 1), ('banana', 2), ('it''s a "quoted" value', 3), ('cherry', 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_varchar AS SELECT * FROM (VALUES ('aa', 1), ('bb', 2), ('cc', 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_boolean AS SELECT * FROM (VALUES (true, 1), (false, 2), (false, 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_enum AS SELECT * FROM (VALUES ('sad', 1), ('ok', 2), ('happy', 3), (NULL, 4)) t(k, v)
+
+statement ok
+CREATE TABLE loc_uuid AS SELECT * FROM (VALUES ('00000000-0000-0000-0000-000000000001'::UUID, 1), ('00000000-0000-0000-0000-000000000002'::UUID, 2), ('ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, 3), (NULL, 4)) t(k, v)
+
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_types CASCADE;
+CREATE SCHEMA pt_types;
+CREATE TYPE pt_types.mood AS ENUM ('sad', 'ok', 'happy');
+$$, prepare = false)
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_types.k_date (k DATE, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_date_p1 PARTITION OF pt_types.k_date FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+CREATE TABLE pt_types.k_date_p2 PARTITION OF pt_types.k_date FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+CREATE TABLE pt_types.k_date_def PARTITION OF pt_types.k_date DEFAULT;
+CREATE TABLE pt_types.k_timestamp (k TIMESTAMP, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_timestamp_p1 PARTITION OF pt_types.k_timestamp FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+CREATE TABLE pt_types.k_timestamp_p2 PARTITION OF pt_types.k_timestamp FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+CREATE TABLE pt_types.k_timestamp_def PARTITION OF pt_types.k_timestamp DEFAULT;
+CREATE TABLE pt_types.k_timestamptz (k TIMESTAMPTZ, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_timestamptz_p1 PARTITION OF pt_types.k_timestamptz FOR VALUES FROM ('2024-01-01 00:00:00+00') TO ('2024-02-01 00:00:00+00');
+CREATE TABLE pt_types.k_timestamptz_p2 PARTITION OF pt_types.k_timestamptz FOR VALUES FROM ('2024-02-01 00:00:00+00') TO ('2024-03-01 00:00:00+00');
+CREATE TABLE pt_types.k_timestamptz_def PARTITION OF pt_types.k_timestamptz DEFAULT;
+CREATE TABLE pt_types.k_smallint (k SMALLINT, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_smallint_p1 PARTITION OF pt_types.k_smallint FOR VALUES FROM (MINVALUE) TO (0);
+CREATE TABLE pt_types.k_smallint_p2 PARTITION OF pt_types.k_smallint FOR VALUES FROM (0) TO (1000);
+CREATE TABLE pt_types.k_smallint_def PARTITION OF pt_types.k_smallint DEFAULT;
+CREATE TABLE pt_types.k_bigint (k BIGINT, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_bigint_p1 PARTITION OF pt_types.k_bigint FOR VALUES FROM (MINVALUE) TO (0);
+CREATE TABLE pt_types.k_bigint_p2 PARTITION OF pt_types.k_bigint FOR VALUES FROM (0) TO (10000000000);
+CREATE TABLE pt_types.k_bigint_def PARTITION OF pt_types.k_bigint DEFAULT;
+CREATE TABLE pt_types.k_numeric (k NUMERIC(10,2), v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_numeric_p1 PARTITION OF pt_types.k_numeric FOR VALUES FROM (0) TO (100);
+CREATE TABLE pt_types.k_numeric_p2 PARTITION OF pt_types.k_numeric FOR VALUES FROM (100) TO (1000);
+CREATE TABLE pt_types.k_numeric_def PARTITION OF pt_types.k_numeric DEFAULT;
+CREATE TABLE pt_types.k_double (k DOUBLE PRECISION, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_double_p1 PARTITION OF pt_types.k_double FOR VALUES FROM (0) TO (1);
+CREATE TABLE pt_types.k_double_p2 PARTITION OF pt_types.k_double FOR VALUES FROM (1) TO (2);
+CREATE TABLE pt_types.k_double_def PARTITION OF pt_types.k_double DEFAULT;
+CREATE TABLE pt_types.k_text_range (k TEXT, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_text_range_p1 PARTITION OF pt_types.k_text_range FOR VALUES FROM (MINVALUE) TO ('m');
+CREATE TABLE pt_types.k_text_range_p2 PARTITION OF pt_types.k_text_range FOR VALUES FROM ('m') TO (MAXVALUE);
+CREATE TABLE pt_types.k_text_range_def PARTITION OF pt_types.k_text_range DEFAULT;
+CREATE TABLE pt_types.k_text_list (k TEXT, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_text_list_p1 PARTITION OF pt_types.k_text_list FOR VALUES IN ('apple', 'avocado');
+CREATE TABLE pt_types.k_text_list_p2 PARTITION OF pt_types.k_text_list FOR VALUES IN ('banana', 'it''s a "quoted" value');
+CREATE TABLE pt_types.k_text_list_def PARTITION OF pt_types.k_text_list DEFAULT;
+CREATE TABLE pt_types.k_varchar (k VARCHAR(5), v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_varchar_p1 PARTITION OF pt_types.k_varchar FOR VALUES IN ('aa');
+CREATE TABLE pt_types.k_varchar_p2 PARTITION OF pt_types.k_varchar FOR VALUES IN ('bb', 'cc');
+CREATE TABLE pt_types.k_varchar_def PARTITION OF pt_types.k_varchar DEFAULT;
+CREATE TABLE pt_types.k_boolean (k BOOLEAN, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_boolean_p1 PARTITION OF pt_types.k_boolean FOR VALUES IN (true);
+CREATE TABLE pt_types.k_boolean_p2 PARTITION OF pt_types.k_boolean FOR VALUES IN (false);
+CREATE TABLE pt_types.k_boolean_def PARTITION OF pt_types.k_boolean DEFAULT;
+CREATE TABLE pt_types.k_enum (k pt_types.mood, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_enum_p1 PARTITION OF pt_types.k_enum FOR VALUES IN ('sad');
+CREATE TABLE pt_types.k_enum_p2 PARTITION OF pt_types.k_enum FOR VALUES IN ('ok', 'happy');
+CREATE TABLE pt_types.k_enum_def PARTITION OF pt_types.k_enum DEFAULT;
+CREATE TABLE pt_types.k_uuid (k UUID, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_uuid_p1 PARTITION OF pt_types.k_uuid FOR VALUES IN ('00000000-0000-0000-0000-000000000001');
+CREATE TABLE pt_types.k_uuid_p2 PARTITION OF pt_types.k_uuid FOR VALUES IN ('00000000-0000-0000-0000-000000000002', 'ffffffff-ffff-ffff-ffff-ffffffffffff');
+CREATE TABLE pt_types.k_uuid_def PARTITION OF pt_types.k_uuid DEFAULT;
+$$, prepare = false)
+
+# keys of several columns, expressions as keys
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_types.k_multi (y INT, m INT, v INT) PARTITION BY RANGE (y, m);
+CREATE TABLE pt_types.k_multi_p1 PARTITION OF pt_types.k_multi FOR VALUES FROM (2024, 1) TO (2024, 7);
+CREATE TABLE pt_types.k_multi_p2 PARTITION OF pt_types.k_multi FOR VALUES FROM (2024, 7) TO (2025, 1);
+CREATE TABLE pt_types.k_multi_def PARTITION OF pt_types.k_multi DEFAULT;
+CREATE TABLE pt_types.k_expr (id INT, name TEXT, v INT) PARTITION BY LIST ((id % 2));
+CREATE TABLE pt_types.k_expr_p1 PARTITION OF pt_types.k_expr FOR VALUES IN (1);
+CREATE TABLE pt_types.k_expr_p2 PARTITION OF pt_types.k_expr FOR VALUES IN (0);
+CREATE TABLE pt_types.k_expr_def PARTITION OF pt_types.k_expr DEFAULT;
+CREATE TABLE pt_types.k_lower (name TEXT, v INT) PARTITION BY LIST (lower(name));
+CREATE TABLE pt_types.k_lower_p1 PARTITION OF pt_types.k_lower FOR VALUES IN ('a');
+CREATE TABLE pt_types.k_lower_p2 PARTITION OF pt_types.k_lower FOR VALUES IN ('b', 'c');
+CREATE TABLE pt_types.k_lower_def PARTITION OF pt_types.k_lower DEFAULT;
+CREATE TABLE pt_types.k_hash2 (a INT, b TEXT, v INT) PARTITION BY HASH (a, b);
+CREATE TABLE pt_types.k_hash2_p1 PARTITION OF pt_types.k_hash2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_types.k_hash2_p2 PARTITION OF pt_types.k_hash2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# DATE
+query I
+INSERT INTO s.pt_types.k_date VALUES (DATE '2024-01-15', 1), (DATE '2024-02-01', 2), (DATE '2024-02-29', 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_date SELECT k, v + 10 FROM loc_date
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_date SELECT k, v + 20 FROM s.pt_types.k_date WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_date ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_date_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_date_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_date_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_date WHERE k = DATE '2024-01-15' ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_date WHERE k = DATE '2024-02-29' ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_date WHERE k >= DATE '2024-02-01' AND k < DATE '2024-03-01' ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_date WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# TIMESTAMP
+query I
+INSERT INTO s.pt_types.k_timestamp VALUES (TIMESTAMP '2024-01-31 23:59:59.999999', 1), (TIMESTAMP '2024-02-01 00:00:00', 2), (TIMESTAMP '2024-02-15 12:30:00', 3), (TIMESTAMP '2030-01-01 00:00:00', 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_timestamp SELECT k, v + 10 FROM loc_timestamp
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_timestamp SELECT k, v + 20 FROM s.pt_types.k_timestamp WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_timestamp ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_timestamp_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_timestamp_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_timestamp_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_timestamp WHERE k = TIMESTAMP '2024-01-31 23:59:59.999999' ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_timestamp WHERE k = TIMESTAMP '2024-02-15 12:30:00' ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_timestamp WHERE k BETWEEN TIMESTAMP '2024-02-01 00:00:00' AND TIMESTAMP '2024-02-29 00:00:00' ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+# TIMESTAMPTZ
+query I
+INSERT INTO s.pt_types.k_timestamptz VALUES (TIMESTAMPTZ '2024-01-31 23:00:00+00', 1), (TIMESTAMPTZ '2024-02-01 00:00:00+00', 2), (TIMESTAMPTZ '2024-02-15 12:30:00+00', 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_timestamptz SELECT k, v + 10 FROM loc_timestamptz
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_timestamptz SELECT k, v + 20 FROM s.pt_types.k_timestamptz WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz WHERE k = TIMESTAMPTZ '2024-01-31 23:00:00+00' ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz WHERE k = TIMESTAMPTZ '2024-02-15 12:30:00+00' ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz WHERE k >= TIMESTAMPTZ '2024-02-01 00:00:00+00' AND k < TIMESTAMPTZ '2024-03-01 00:00:00+00' ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# SMALLINT
+query I
+INSERT INTO s.pt_types.k_smallint VALUES (-32768, 1), (0, 2), (999, 3), (32767, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_smallint SELECT k, v + 10 FROM loc_smallint
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_smallint SELECT k, v + 20 FROM s.pt_types.k_smallint WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_smallint ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_smallint_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_smallint_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_smallint_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_smallint WHERE k = -32768 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_smallint WHERE k = 999 ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_smallint WHERE k BETWEEN 0 AND 999 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+# BIGINT
+query I
+INSERT INTO s.pt_types.k_bigint VALUES (-9223372036854775807, 1), (0, 2), (9999999999, 3), (10000000000, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_bigint SELECT k, v + 10 FROM loc_bigint
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_bigint SELECT k, v + 20 FROM s.pt_types.k_bigint WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_bigint ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_bigint_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_bigint_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_bigint_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_bigint WHERE k = -9223372036854775807 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_bigint WHERE k = 9999999999 ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_bigint WHERE k >= 0 AND k < 10000000000 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+# NUMERIC(10,2)
+query I
+INSERT INTO s.pt_types.k_numeric VALUES (99.99, 1), (100.00, 2), (999.99, 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_numeric SELECT k, v + 10 FROM loc_numeric
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_numeric SELECT k, v + 20 FROM s.pt_types.k_numeric WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_numeric ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_numeric_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_numeric_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_numeric_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_numeric WHERE k = 99.99 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_numeric WHERE k = 999.99 ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_numeric WHERE k >= 100 AND k <= 999.99 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_numeric WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# DOUBLE PRECISION
+query I
+INSERT INTO s.pt_types.k_double VALUES (0.5, 1), (1.0, 2), (1.75, 3), (-0.25, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_double SELECT k, v + 10 FROM loc_double
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_double SELECT k, v + 20 FROM s.pt_types.k_double WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_double ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_double_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_double_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_double_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_double WHERE k = 0.5 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_double WHERE k = 1.75 ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_double WHERE k >= 1.0 AND k < 2.0 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+# TEXT
+query I
+INSERT INTO s.pt_types.k_text_range VALUES ('alpha', 1), ('november', 2), ('zulu', 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_text_range SELECT k, v + 10 FROM loc_text_range
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_text_range SELECT k, v + 20 FROM s.pt_types.k_text_range WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_text_range ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_text_range_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_text_range_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_text_range_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_text_range WHERE k = 'alpha' ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_text_range WHERE k = 'zulu' ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_text_range WHERE k IN ('november', 'zulu') ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_text_range WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# TEXT
+query I
+INSERT INTO s.pt_types.k_text_list VALUES ('apple', 1), ('banana', 2), ('it''s a "quoted" value', 3), ('cherry', 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_text_list SELECT k, v + 10 FROM loc_text_list
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_text_list SELECT k, v + 20 FROM s.pt_types.k_text_list WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_text_list ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_text_list_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_text_list_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_text_list_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_text_list WHERE k = 'apple' ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_text_list WHERE k = 'it''s a "quoted" value' ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_text_list WHERE k IN ('banana', 'it''s a "quoted" value') ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+# VARCHAR(5)
+query I
+INSERT INTO s.pt_types.k_varchar VALUES ('aa', 1), ('bb', 2), ('cc', 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_varchar SELECT k, v + 10 FROM loc_varchar
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_varchar SELECT k, v + 20 FROM s.pt_types.k_varchar WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_varchar ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_varchar_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_varchar_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_varchar_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_varchar WHERE k = 'aa' ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_varchar WHERE k = 'cc' ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_varchar WHERE k > 'aa' ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_varchar WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# BOOLEAN
+query I
+INSERT INTO s.pt_types.k_boolean VALUES (true, 1), (false, 2), (false, 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_boolean SELECT k, v + 10 FROM loc_boolean
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_boolean SELECT k, v + 20 FROM s.pt_types.k_boolean WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_boolean ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_boolean_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_boolean_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_boolean_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_boolean WHERE k = true ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_boolean WHERE NOT k ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_boolean WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# ENUM
+query I
+INSERT INTO s.pt_types.k_enum VALUES ('sad', 1), ('ok', 2), ('happy', 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_enum SELECT k, v + 10 FROM loc_enum
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_enum SELECT k, v + 20 FROM s.pt_types.k_enum WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_enum ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_enum_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_enum_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_enum_def ORDER BY v
+----
+4
+14
+24
+
+# an equality filter on a Postgres ENUM column is not supported without the remote pushdown, on plain tables as well
+query I
+SELECT v FROM s.pt_types.k_enum WHERE k IN ('ok', 'happy') ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_enum WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# UUID
+query I
+INSERT INTO s.pt_types.k_uuid VALUES ('00000000-0000-0000-0000-000000000001'::UUID, 1), ('00000000-0000-0000-0000-000000000002'::UUID, 2), ('ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, 3), (NULL, 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_uuid SELECT k, v + 10 FROM loc_uuid
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_uuid SELECT k, v + 20 FROM s.pt_types.k_uuid WHERE v < 10
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_uuid ORDER BY v
+----
+1
+2
+3
+4
+11
+12
+13
+14
+21
+22
+23
+24
+
+query I
+SELECT v FROM s.pt_types.k_uuid_p1 ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_uuid_p2 ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_uuid_def ORDER BY v
+----
+4
+14
+24
+
+query I
+SELECT v FROM s.pt_types.k_uuid WHERE k = '00000000-0000-0000-0000-000000000001'::UUID ORDER BY v
+----
+1
+11
+21
+
+query I
+SELECT v FROM s.pt_types.k_uuid WHERE k = 'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID ORDER BY v
+----
+3
+13
+23
+
+query I
+SELECT v FROM s.pt_types.k_uuid WHERE k IN ('00000000-0000-0000-0000-000000000002'::UUID, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID) ORDER BY v
+----
+2
+3
+12
+13
+22
+23
+
+query I
+SELECT v FROM s.pt_types.k_uuid WHERE k IS NULL ORDER BY v
+----
+4
+14
+24
+
+# a key of two columns
+query I
+INSERT INTO s.pt_types.k_multi VALUES (2024, 6, 1), (2024, 7, 2), (2024, 12, 3), (2025, 1, 4), (2024, NULL, 5), (NULL, 3, 6)
+----
+6
+
+statement ok
+CREATE OR REPLACE TABLE loc_multi AS SELECT * FROM (VALUES (2024, 1, 11), (2024, 9, 12), (2023, 12, 13)) t(y, m, v)
+
+query I
+INSERT INTO s.pt_types.k_multi SELECT * FROM loc_multi
+----
+3
+
+query I
+SELECT v FROM s.pt_types.k_multi_p1 ORDER BY v
+----
+1
+11
+
+query I
+SELECT v FROM s.pt_types.k_multi_p2 ORDER BY v
+----
+2
+3
+12
+
+query I
+SELECT v FROM s.pt_types.k_multi_def ORDER BY v
+----
+4
+5
+6
+13
+
+query I
+SELECT v FROM s.pt_types.k_multi WHERE y = 2024 AND m >= 7 ORDER BY v
+----
+2
+3
+12
+
+query I
+SELECT v FROM s.pt_types.k_multi WHERE (y, m) = (2024, 6)
+----
+1
+
+query III
+SELECT y, count(*), sum(v) FROM s.pt_types.k_multi GROUP BY y ORDER BY y NULLS LAST
+----
+2023	1	13
+2024	6	34
+2025	1	4
+NULL	1	6
+
+# an expression of a column
+query I
+INSERT INTO s.pt_types.k_expr VALUES (1, 'one', 1), (2, 'two', 2), (3, 'three', 3), (NULL, 'null', 4)
+----
+4
+
+query I
+INSERT INTO s.pt_types.k_expr SELECT i, 'range', i FROM range(11, 15) t(i)
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_expr_p1 ORDER BY v
+----
+1
+3
+11
+13
+
+query I
+SELECT v FROM s.pt_types.k_expr_p2 ORDER BY v
+----
+2
+12
+14
+
+query I
+SELECT v FROM s.pt_types.k_expr_def ORDER BY v
+----
+4
+
+query I
+SELECT v FROM s.pt_types.k_expr WHERE id % 2 = 1 ORDER BY v
+----
+1
+3
+11
+13
+
+query I
+SELECT v FROM s.pt_types.k_expr WHERE id = 2
+----
+2
+
+# a function of a column
+query I
+INSERT INTO s.pt_types.k_lower VALUES ('A', 1), ('b', 2), ('C', 3), ('D', 4), (NULL, 5)
+----
+5
+
+query I
+INSERT INTO s.pt_types.k_lower SELECT chr(65 + i::INTEGER), i + 11 FROM range(4) t(i)
+----
+4
+
+query TI
+SELECT name, v FROM s.pt_types.k_lower_p1 ORDER BY v
+----
+A	1
+A	11
+
+query TI
+SELECT name, v FROM s.pt_types.k_lower_p2 ORDER BY v
+----
+b	2
+C	3
+B	12
+C	13
+
+query TI
+SELECT name, v FROM s.pt_types.k_lower_def ORDER BY v
+----
+D	4
+NULL	5
+D	14
+
+query I
+SELECT v FROM s.pt_types.k_lower WHERE name = 'C' ORDER BY v
+----
+3
+13
+
+query I
+SELECT v FROM s.pt_types.k_lower WHERE lower(name) = 'b' ORDER BY v
+----
+2
+12
+
+# a hash of two columns
+query I
+INSERT INTO s.pt_types.k_hash2 SELECT i, 'k' || (i % 7), i FROM range(100) t(i)
+----
+100
+
+query I
+INSERT INTO s.pt_types.k_hash2 VALUES (NULL, NULL, 100), (1, NULL, 101), (NULL, 'x', 102)
+----
+3
+
+query II
+SELECT count(*), sum(v) FROM s.pt_types.k_hash2
+----
+103	5253
+
+query I
+SELECT (SELECT count(*) FROM s.pt_types.k_hash2_p1) + (SELECT count(*) FROM s.pt_types.k_hash2_p2)
+----
+103
+
+query I
+SELECT (SELECT count(*) FROM s.pt_types.k_hash2_p1) BETWEEN 20 AND 83
+----
+true
+
+query II
+SELECT a, v FROM s.pt_types.k_hash2 WHERE a = 42 AND b = 'k0'
+----
+42	42
+
+query I
+SELECT count(*) FROM s.pt_types.k_hash2 WHERE b = 'k3'
+----
+14
+
+statement ok
+DETACH s
+
+endloop
+
+# UPDATE and DELETE by the key: executed in Postgres (remote pushdown), and by DuckDB with the row ids of the rows
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_types CASCADE;
+CREATE SCHEMA pt_types;
+CREATE TYPE pt_types.mood AS ENUM ('sad', 'ok', 'happy');
+$$, prepare = false)
+
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_types.k_date (k DATE, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_date_p1 PARTITION OF pt_types.k_date FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+CREATE TABLE pt_types.k_date_p2 PARTITION OF pt_types.k_date FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+CREATE TABLE pt_types.k_date_def PARTITION OF pt_types.k_date DEFAULT;
+CREATE TABLE pt_types.k_timestamp (k TIMESTAMP, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_timestamp_p1 PARTITION OF pt_types.k_timestamp FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+CREATE TABLE pt_types.k_timestamp_p2 PARTITION OF pt_types.k_timestamp FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+CREATE TABLE pt_types.k_timestamp_def PARTITION OF pt_types.k_timestamp DEFAULT;
+CREATE TABLE pt_types.k_timestamptz (k TIMESTAMPTZ, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_timestamptz_p1 PARTITION OF pt_types.k_timestamptz FOR VALUES FROM ('2024-01-01 00:00:00+00') TO ('2024-02-01 00:00:00+00');
+CREATE TABLE pt_types.k_timestamptz_p2 PARTITION OF pt_types.k_timestamptz FOR VALUES FROM ('2024-02-01 00:00:00+00') TO ('2024-03-01 00:00:00+00');
+CREATE TABLE pt_types.k_timestamptz_def PARTITION OF pt_types.k_timestamptz DEFAULT;
+CREATE TABLE pt_types.k_smallint (k SMALLINT, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_smallint_p1 PARTITION OF pt_types.k_smallint FOR VALUES FROM (MINVALUE) TO (0);
+CREATE TABLE pt_types.k_smallint_p2 PARTITION OF pt_types.k_smallint FOR VALUES FROM (0) TO (1000);
+CREATE TABLE pt_types.k_smallint_def PARTITION OF pt_types.k_smallint DEFAULT;
+CREATE TABLE pt_types.k_bigint (k BIGINT, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_bigint_p1 PARTITION OF pt_types.k_bigint FOR VALUES FROM (MINVALUE) TO (0);
+CREATE TABLE pt_types.k_bigint_p2 PARTITION OF pt_types.k_bigint FOR VALUES FROM (0) TO (10000000000);
+CREATE TABLE pt_types.k_bigint_def PARTITION OF pt_types.k_bigint DEFAULT;
+CREATE TABLE pt_types.k_numeric (k NUMERIC(10,2), v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_numeric_p1 PARTITION OF pt_types.k_numeric FOR VALUES FROM (0) TO (100);
+CREATE TABLE pt_types.k_numeric_p2 PARTITION OF pt_types.k_numeric FOR VALUES FROM (100) TO (1000);
+CREATE TABLE pt_types.k_numeric_def PARTITION OF pt_types.k_numeric DEFAULT;
+CREATE TABLE pt_types.k_double (k DOUBLE PRECISION, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_double_p1 PARTITION OF pt_types.k_double FOR VALUES FROM (0) TO (1);
+CREATE TABLE pt_types.k_double_p2 PARTITION OF pt_types.k_double FOR VALUES FROM (1) TO (2);
+CREATE TABLE pt_types.k_double_def PARTITION OF pt_types.k_double DEFAULT;
+CREATE TABLE pt_types.k_text_range (k TEXT, v INT) PARTITION BY RANGE (k);
+CREATE TABLE pt_types.k_text_range_p1 PARTITION OF pt_types.k_text_range FOR VALUES FROM (MINVALUE) TO ('m');
+CREATE TABLE pt_types.k_text_range_p2 PARTITION OF pt_types.k_text_range FOR VALUES FROM ('m') TO (MAXVALUE);
+CREATE TABLE pt_types.k_text_range_def PARTITION OF pt_types.k_text_range DEFAULT;
+CREATE TABLE pt_types.k_text_list (k TEXT, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_text_list_p1 PARTITION OF pt_types.k_text_list FOR VALUES IN ('apple', 'avocado');
+CREATE TABLE pt_types.k_text_list_p2 PARTITION OF pt_types.k_text_list FOR VALUES IN ('banana', 'it''s a "quoted" value');
+CREATE TABLE pt_types.k_text_list_def PARTITION OF pt_types.k_text_list DEFAULT;
+CREATE TABLE pt_types.k_varchar (k VARCHAR(5), v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_varchar_p1 PARTITION OF pt_types.k_varchar FOR VALUES IN ('aa');
+CREATE TABLE pt_types.k_varchar_p2 PARTITION OF pt_types.k_varchar FOR VALUES IN ('bb', 'cc');
+CREATE TABLE pt_types.k_varchar_def PARTITION OF pt_types.k_varchar DEFAULT;
+CREATE TABLE pt_types.k_boolean (k BOOLEAN, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_boolean_p1 PARTITION OF pt_types.k_boolean FOR VALUES IN (true);
+CREATE TABLE pt_types.k_boolean_p2 PARTITION OF pt_types.k_boolean FOR VALUES IN (false);
+CREATE TABLE pt_types.k_boolean_def PARTITION OF pt_types.k_boolean DEFAULT;
+CREATE TABLE pt_types.k_enum (k pt_types.mood, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_enum_p1 PARTITION OF pt_types.k_enum FOR VALUES IN ('sad');
+CREATE TABLE pt_types.k_enum_p2 PARTITION OF pt_types.k_enum FOR VALUES IN ('ok', 'happy');
+CREATE TABLE pt_types.k_enum_def PARTITION OF pt_types.k_enum DEFAULT;
+CREATE TABLE pt_types.k_uuid (k UUID, v INT) PARTITION BY LIST (k);
+CREATE TABLE pt_types.k_uuid_p1 PARTITION OF pt_types.k_uuid FOR VALUES IN ('00000000-0000-0000-0000-000000000001');
+CREATE TABLE pt_types.k_uuid_p2 PARTITION OF pt_types.k_uuid FOR VALUES IN ('00000000-0000-0000-0000-000000000002', 'ffffffff-ffff-ffff-ffff-ffffffffffff');
+CREATE TABLE pt_types.k_uuid_def PARTITION OF pt_types.k_uuid DEFAULT;
+$$, prepare = false)
+
+# keys of several columns, expressions as keys
+statement ok
+CALL postgres_execute('pg', $$
+CREATE TABLE pt_types.k_multi (y INT, m INT, v INT) PARTITION BY RANGE (y, m);
+CREATE TABLE pt_types.k_multi_p1 PARTITION OF pt_types.k_multi FOR VALUES FROM (2024, 1) TO (2024, 7);
+CREATE TABLE pt_types.k_multi_p2 PARTITION OF pt_types.k_multi FOR VALUES FROM (2024, 7) TO (2025, 1);
+CREATE TABLE pt_types.k_multi_def PARTITION OF pt_types.k_multi DEFAULT;
+CREATE TABLE pt_types.k_expr (id INT, name TEXT, v INT) PARTITION BY LIST ((id % 2));
+CREATE TABLE pt_types.k_expr_p1 PARTITION OF pt_types.k_expr FOR VALUES IN (1);
+CREATE TABLE pt_types.k_expr_p2 PARTITION OF pt_types.k_expr FOR VALUES IN (0);
+CREATE TABLE pt_types.k_expr_def PARTITION OF pt_types.k_expr DEFAULT;
+CREATE TABLE pt_types.k_lower (name TEXT, v INT) PARTITION BY LIST (lower(name));
+CREATE TABLE pt_types.k_lower_p1 PARTITION OF pt_types.k_lower FOR VALUES IN ('a');
+CREATE TABLE pt_types.k_lower_p2 PARTITION OF pt_types.k_lower FOR VALUES IN ('b', 'c');
+CREATE TABLE pt_types.k_lower_def PARTITION OF pt_types.k_lower DEFAULT;
+CREATE TABLE pt_types.k_hash2 (a INT, b TEXT, v INT) PARTITION BY HASH (a, b);
+CREATE TABLE pt_types.k_hash2_p1 PARTITION OF pt_types.k_hash2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_types.k_hash2_p2 PARTITION OF pt_types.k_hash2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# DATE
+query I
+INSERT INTO s.pt_types.k_date VALUES (DATE '2024-01-15', 1), (DATE '2024-02-01', 2), (DATE '2024-02-29', 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_date SET k = DATE '2024-02-01' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_date_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_date_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_date WHERE k = DATE '2024-02-01'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_date ORDER BY v
+----
+3
+4
+
+# TIMESTAMP
+query I
+INSERT INTO s.pt_types.k_timestamp VALUES (TIMESTAMP '2024-01-31 23:59:59.999999', 1), (TIMESTAMP '2024-02-01 00:00:00', 2), (TIMESTAMP '2024-02-15 12:30:00', 3), (TIMESTAMP '2030-01-01 00:00:00', 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_timestamp SET k = TIMESTAMP '2024-02-01 00:00:00' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_timestamp_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_timestamp_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_timestamp WHERE k = TIMESTAMP '2024-02-01 00:00:00'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_timestamp ORDER BY v
+----
+3
+4
+
+# TIMESTAMPTZ
+query I
+INSERT INTO s.pt_types.k_timestamptz VALUES (TIMESTAMPTZ '2024-01-31 23:00:00+00', 1), (TIMESTAMPTZ '2024-02-01 00:00:00+00', 2), (TIMESTAMPTZ '2024-02-15 12:30:00+00', 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_timestamptz SET k = TIMESTAMPTZ '2024-02-01 00:00:00+00' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_timestamptz WHERE k = TIMESTAMPTZ '2024-02-01 00:00:00+00'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_timestamptz ORDER BY v
+----
+3
+4
+
+# SMALLINT
+query I
+INSERT INTO s.pt_types.k_smallint VALUES (-32768, 1), (0, 2), (999, 3), (32767, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_smallint SET k = 0 WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_smallint_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_smallint_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_smallint WHERE k = 0
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_smallint ORDER BY v
+----
+3
+4
+
+# BIGINT
+query I
+INSERT INTO s.pt_types.k_bigint VALUES (-9223372036854775807, 1), (0, 2), (9999999999, 3), (10000000000, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_bigint SET k = 0 WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_bigint_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_bigint_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_bigint WHERE k = 0
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_bigint ORDER BY v
+----
+3
+4
+
+# NUMERIC(10,2)
+query I
+INSERT INTO s.pt_types.k_numeric VALUES (99.99, 1), (100.00, 2), (999.99, 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_numeric SET k = 100.00 WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_numeric_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_numeric_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_numeric WHERE k = 100.00
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_numeric ORDER BY v
+----
+3
+4
+
+# DOUBLE PRECISION
+query I
+INSERT INTO s.pt_types.k_double VALUES (0.5, 1), (1.0, 2), (1.75, 3), (-0.25, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_double SET k = 1.0 WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_double_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_double_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_double WHERE k = 1.0
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_double ORDER BY v
+----
+3
+4
+
+# TEXT
+query I
+INSERT INTO s.pt_types.k_text_range VALUES ('alpha', 1), ('november', 2), ('zulu', 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_text_range SET k = 'november' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_text_range_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_text_range_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_text_range WHERE k = 'november'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_text_range ORDER BY v
+----
+3
+4
+
+# TEXT
+query I
+INSERT INTO s.pt_types.k_text_list VALUES ('apple', 1), ('banana', 2), ('it''s a "quoted" value', 3), ('cherry', 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_text_list SET k = 'banana' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_text_list_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_text_list_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_text_list WHERE k = 'banana'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_text_list ORDER BY v
+----
+3
+4
+
+# VARCHAR(5)
+query I
+INSERT INTO s.pt_types.k_varchar VALUES ('aa', 1), ('bb', 2), ('cc', 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_varchar SET k = 'bb' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_varchar_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_varchar_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_varchar WHERE k = 'bb'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_varchar ORDER BY v
+----
+3
+4
+
+# BOOLEAN
+query I
+INSERT INTO s.pt_types.k_boolean VALUES (true, 1), (false, 2), (false, 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_boolean SET k = false WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_boolean_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_boolean_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_boolean WHERE k = false
+----
+3
+
+query I
+SELECT v FROM s.pt_types.k_boolean ORDER BY v
+----
+4
+
+# UUID
+query I
+INSERT INTO s.pt_types.k_uuid VALUES ('00000000-0000-0000-0000-000000000001'::UUID, 1), ('00000000-0000-0000-0000-000000000002'::UUID, 2), ('ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_uuid SET k = '00000000-0000-0000-0000-000000000002'::UUID WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_uuid_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_uuid_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_uuid WHERE k = '00000000-0000-0000-0000-000000000002'::UUID
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_uuid ORDER BY v
+----
+3
+4
+
+statement ok
+DETACH s
+
+endloop
+
+# an ENUM key: without the remote pushdown DuckDB does not filter on an ENUM column or update it (plain tables as well)
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DELETE FROM s.pt_types.k_enum
+
+# ENUM
+query I
+INSERT INTO s.pt_types.k_enum VALUES ('sad', 1), ('ok', 2), ('happy', 3), (NULL, 4)
+----
+4
+
+# the key of a row is updated: the row moves to the partition of the new key
+query I
+UPDATE s.pt_types.k_enum SET k = 'ok' WHERE v = 1
+----
+1
+
+query I
+SELECT v FROM s.pt_types.k_enum_p1 ORDER BY v
+----
+
+query I
+SELECT v FROM s.pt_types.k_enum_p2 ORDER BY v
+----
+1
+2
+3
+
+query I
+DELETE FROM s.pt_types.k_enum WHERE k = 'ok'
+----
+2
+
+query I
+SELECT v FROM s.pt_types.k_enum ORDER BY v
+----
+3
+4
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_types CASCADE')

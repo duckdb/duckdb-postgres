@@ -1,0 +1,379 @@
+# name: test/sql/partition/partition_scan_parallel.test
+# description: Scans of larger partitioned tables: parallel ctid range scans of the leaf partitions, single scans of the partitioned parents, scans after inserts in the same transaction
+# group: [partition]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_parallel CASCADE;
+CREATE SCHEMA pt_parallel;
+CREATE TABLE pt_parallel.t_plain (id INT, grp INT, val TEXT, pad TEXT);
+CREATE TABLE pt_parallel.t_range (id INT, grp INT, val TEXT, pad TEXT) PARTITION BY RANGE (id);
+CREATE TABLE pt_parallel.t_range_1 PARTITION OF pt_parallel.t_range FOR VALUES FROM (1) TO (10001);
+CREATE TABLE pt_parallel.t_range_2 PARTITION OF pt_parallel.t_range FOR VALUES FROM (10001) TO (20001);
+CREATE TABLE pt_parallel.t_range_3 PARTITION OF pt_parallel.t_range FOR VALUES FROM (20001) TO (30001);
+CREATE TABLE pt_parallel.t_range_4 PARTITION OF pt_parallel.t_range FOR VALUES FROM (30001) TO (40001);
+CREATE TABLE pt_parallel.t_range_def PARTITION OF pt_parallel.t_range DEFAULT;
+CREATE TABLE pt_parallel.t_hash (id INT, grp INT, val TEXT, pad TEXT) PARTITION BY HASH (id);
+CREATE TABLE pt_parallel.t_hash_0 PARTITION OF pt_parallel.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE pt_parallel.t_hash_1 PARTITION OF pt_parallel.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE pt_parallel.t_hash_2 PARTITION OF pt_parallel.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE pt_parallel.t_hash_3 PARTITION OF pt_parallel.t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+CREATE TABLE pt_parallel.t_multi (id INT, grp INT, val TEXT, pad TEXT) PARTITION BY LIST (grp);
+CREATE TABLE pt_parallel.t_multi_lo PARTITION OF pt_parallel.t_multi FOR VALUES IN (0, 1, 2, 3, 4) PARTITION BY RANGE (id);
+CREATE TABLE pt_parallel.t_multi_lo_1 PARTITION OF pt_parallel.t_multi_lo FOR VALUES FROM (MINVALUE) TO (20001);
+CREATE TABLE pt_parallel.t_multi_lo_2 PARTITION OF pt_parallel.t_multi_lo FOR VALUES FROM (20001) TO (MAXVALUE);
+CREATE TABLE pt_parallel.t_multi_hi PARTITION OF pt_parallel.t_multi FOR VALUES IN (5, 6, 7, 8, 9);
+INSERT INTO pt_parallel.t_plain SELECT i, i % 10, 'val_' || i, repeat('x', 50) FROM generate_series(1, 40000) i;
+INSERT INTO pt_parallel.t_range SELECT * FROM pt_parallel.t_plain;
+INSERT INTO pt_parallel.t_hash SELECT * FROM pt_parallel.t_plain;
+INSERT INTO pt_parallel.t_multi SELECT * FROM pt_parallel.t_plain;
+ANALYZE pt_parallel.t_plain;
+ANALYZE pt_parallel.t_range;
+ANALYZE pt_parallel.t_hash;
+ANALYZE pt_parallel.t_multi;
+$$, prepare = false)
+
+statement ok
+CREATE TABLE loc AS SELECT i * 1000 AS id FROM range(1, 41) t(i)
+
+statement ok
+SET pg_pages_per_task = 10
+
+statement ok
+SET pg_connection_limit = 8
+
+# the scans are run by DuckDB (the queries that are run by Postgres are in partition_scan.test)
+statement ok
+SET pg_enable_remote_pushdown = false
+
+foreach attach_options READ_ONLY READ_WRITE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, {attach_options})
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads}
+
+foreach tbl t_plain t_range t_hash t_multi
+
+query IIIII
+SELECT count(*), sum(id), sum(grp), count(DISTINCT id), sum(length(pad)) FROM s.pt_parallel.{tbl}
+----
+40000	800020000	180000	40000	2000000
+
+query III
+SELECT grp, count(*), sum(id) FROM s.pt_parallel.{tbl} GROUP BY grp ORDER BY grp
+----
+0	4000	80020000
+1	4000	79984000
+2	4000	79988000
+3	4000	79992000
+4	4000	79996000
+5	4000	80000000
+6	4000	80004000
+7	4000	80008000
+8	4000	80012000
+9	4000	80016000
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.{tbl} WHERE id > 9990 AND id <= 30010
+----
+20020	400410010
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.{tbl} WHERE val LIKE 'val_399%'
+----
+111	4035294
+
+query II
+SELECT count(*), sum(t.id) FROM s.pt_parallel.{tbl} t JOIN loc ON t.id = loc.id
+----
+40	820000
+
+query IT
+SELECT id, val FROM s.pt_parallel.{tbl} ORDER BY id DESC LIMIT 3
+----
+40000	val_40000
+39999	val_39999
+39998	val_39998
+
+query I
+SELECT count(*) FROM (SELECT id FROM s.pt_parallel.{tbl} LIMIT 1000)
+----
+1000
+
+# the table and its copy have the same rows
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_parallel.{tbl} EXCEPT SELECT * FROM s.pt_parallel.t_plain)
+----
+0
+
+query II
+SELECT count(*), sum(a.id) FROM s.pt_parallel.{tbl} a JOIN s.pt_parallel.t_plain b ON a.id = b.id WHERE a.grp = 3
+----
+4000	79992000
+
+endloop
+
+# the partitions
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.t_range_1
+----
+10000	50005000
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.t_range_2
+----
+10000	150005000
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.t_range_4
+----
+10000	350005000
+
+query I
+SELECT count(*) FROM s.pt_parallel.t_range_def
+----
+0
+
+query II
+SELECT count(*), sum(id) FROM (
+	SELECT id FROM s.pt_parallel.t_range_1 UNION ALL SELECT id FROM s.pt_parallel.t_range_2 UNION ALL
+	SELECT id FROM s.pt_parallel.t_range_3 UNION ALL SELECT id FROM s.pt_parallel.t_range_4)
+----
+40000	800020000
+
+query II
+SELECT count(*), sum(id) FROM (
+	SELECT id FROM s.pt_parallel.t_hash_0 UNION ALL SELECT id FROM s.pt_parallel.t_hash_1 UNION ALL
+	SELECT id FROM s.pt_parallel.t_hash_2 UNION ALL SELECT id FROM s.pt_parallel.t_hash_3)
+----
+40000	800020000
+
+# a partition that is partitioned
+query III
+SELECT count(*), sum(id), max(grp) FROM s.pt_parallel.t_multi_lo
+----
+20000	399980000	4
+
+query III
+SELECT count(*), sum(id), max(id) FROM s.pt_parallel.t_multi_lo_1
+----
+10000	99990000	20000
+
+query III
+SELECT count(*), sum(id), min(grp) FROM s.pt_parallel.t_multi_hi
+----
+20000	400040000	5
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+# the queries of the scans: a partition is read with ctid ranges
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, READ_ONLY)
+
+statement ok
+SET threads = 4
+
+statement ok
+SET pg_pages_per_task = 1
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.t_range_3
+----
+10000	250005000
+
+query I
+SELECT count(*) > 1 FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%"t_range_3"%' AND query LIKE '%ctid BETWEEN%'
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# the rows of a partitioned table are in its partitions: one query without ctid ranges
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.t_range
+----
+40000	800020000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%"pt_parallel"."t_range"%'
+----
+1	0
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.t_multi_lo
+----
+20000	399980000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%"pt_parallel"."t_multi_lo"%'
+----
+1	0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+DETACH s
+
+statement ok
+SET pg_pages_per_task = 10
+
+# scans of a partitioned table that has got rows in the same attach (the page count of the table is estimated
+# after an insert)
+foreach pushdown false true
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_hash t_multi
+
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_parallel.{tbl} SELECT 40000 + i, i % 10, 'new_' || i, repeat('y', 50) FROM range(1, 20001) t(i)
+----
+20000
+
+query IIII
+SELECT count(*), sum(id), count(DISTINCT id), sum(grp) FROM s.pt_parallel.{tbl}
+----
+60000	1800030000	60000	270000
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.{tbl} WHERE val LIKE 'new_%'
+----
+20000	1000010000
+
+query II
+SELECT grp, count(*) FROM s.pt_parallel.{tbl} WHERE grp IN (0, 9) GROUP BY grp ORDER BY grp
+----
+0	6000
+9	6000
+
+query I
+SELECT count(*) FROM s.pt_parallel.{tbl} a JOIN s.pt_parallel.{tbl} b ON a.id = b.id
+----
+60000
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), sum(id) FROM s.pt_parallel.{tbl}
+----
+40000	800020000
+
+# committed
+query I
+INSERT INTO s.pt_parallel.{tbl} SELECT 40000 + i, i % 10, 'new_' || i, repeat('y', 50) FROM range(1, 10001) t(i)
+----
+10000
+
+query IIII
+SELECT count(*), sum(id), count(DISTINCT id), sum(grp) FROM s.pt_parallel.{tbl}
+----
+50000	1250025000	50000	225000
+
+query I
+INSERT INTO s.pt_parallel.{tbl} SELECT id + 10000, grp, val, pad FROM s.pt_parallel.{tbl} WHERE id > 40000
+----
+10000
+
+query IIII
+SELECT count(*), sum(id), count(DISTINCT id), sum(grp) FROM s.pt_parallel.{tbl}
+----
+60000	1800030000	60000	270000
+
+endloop
+
+# the new rows are in the DEFAULT partition
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_parallel.t_range_def
+----
+20000	40001	60000
+
+query III
+SELECT count(*), min(id), max(id) FROM s.pt_parallel.t_multi_lo_2
+----
+20000	20001	60000
+
+# large deletes and updates of rows of all the partitions, the updated rows move to other partitions of t_multi
+# (the statements are run by Postgres)
+statement ok
+DETACH s
+
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_hash t_multi
+
+query I
+UPDATE s.pt_parallel.{tbl} SET val = 'updated', grp = 9 - grp WHERE id % 3 = 0
+----
+20000
+
+query I
+DELETE FROM s.pt_parallel.{tbl} WHERE id > 40000
+----
+20000
+
+query IIII
+SELECT count(*), sum(id), count(*) FILTER (WHERE val = 'updated'), sum(grp) FROM s.pt_parallel.{tbl}
+----
+40000	800020000	13333	179991
+
+query I
+UPDATE s.pt_parallel.{tbl} SET val = 'val_' || id, grp = 9 - grp WHERE val = 'updated'
+----
+13333
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_parallel.{tbl} EXCEPT SELECT * FROM s.pt_parallel.t_plain)
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_parallel CASCADE')

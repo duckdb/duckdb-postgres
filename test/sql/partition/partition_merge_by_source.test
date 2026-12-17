@@ -1,0 +1,133 @@
+# name: test/sql/partition/partition_merge_by_source.test
+# description: MERGE INTO with WHEN NOT MATCHED BY SOURCE and a Postgres table as the source changes the same rows of a partitioned table as of a plain table
+# group: [partition]
+
+# Postgres 17+ runs these statements as a whole (remote pushdown). Postgres 15 and 16 do not have
+# WHEN NOT MATCHED BY SOURCE and Postgres 14 does not have MERGE: the statements are executed by DuckDB there
+# (the rows are updated and deleted by row id, see partition_merge_local.test).
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_merge_by_source CASCADE;
+CREATE SCHEMA pt_merge_by_source;
+CREATE TABLE pt_merge_by_source.t_plain (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2));
+CREATE TABLE pt_merge_by_source.t_range (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_merge_by_source.t_range_1 PARTITION OF pt_merge_by_source.t_range FOR VALUES FROM (MINVALUE) TO (101);
+CREATE TABLE pt_merge_by_source.t_range_2 PARTITION OF pt_merge_by_source.t_range FOR VALUES FROM (101) TO (201);
+CREATE TABLE pt_merge_by_source.t_range_3 PARTITION OF pt_merge_by_source.t_range FOR VALUES FROM (201) TO (301);
+CREATE TABLE pt_merge_by_source.t_range_def PARTITION OF pt_merge_by_source.t_range DEFAULT;
+CREATE TABLE pt_merge_by_source.t_list (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY LIST (grp);
+CREATE TABLE pt_merge_by_source.t_list_01 PARTITION OF pt_merge_by_source.t_list FOR VALUES IN (0, 1);
+CREATE TABLE pt_merge_by_source.t_list_2 PARTITION OF pt_merge_by_source.t_list FOR VALUES IN (2);
+CREATE TABLE pt_merge_by_source.t_list_def PARTITION OF pt_merge_by_source.t_list DEFAULT;
+CREATE TABLE pt_merge_by_source.t_hash (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY HASH (id);
+CREATE TABLE pt_merge_by_source.t_hash_0 PARTITION OF pt_merge_by_source.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE pt_merge_by_source.t_hash_1 PARTITION OF pt_merge_by_source.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE pt_merge_by_source.t_hash_2 PARTITION OF pt_merge_by_source.t_hash FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+CREATE TABLE pt_merge_by_source.t_multi (id INT NOT NULL, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_merge_by_source.t_multi_lo PARTITION OF pt_merge_by_source.t_multi FOR VALUES FROM (MINVALUE) TO (151) PARTITION BY LIST (grp);
+CREATE TABLE pt_merge_by_source.t_multi_lo_012 PARTITION OF pt_merge_by_source.t_multi_lo FOR VALUES IN (0, 1, 2);
+CREATE TABLE pt_merge_by_source.t_multi_lo_rest PARTITION OF pt_merge_by_source.t_multi_lo DEFAULT;
+CREATE TABLE pt_merge_by_source.t_multi_hi PARTITION OF pt_merge_by_source.t_multi FOR VALUES FROM (151) TO (MAXVALUE) PARTITION BY HASH (id);
+CREATE TABLE pt_merge_by_source.t_multi_hi_0 PARTITION OF pt_merge_by_source.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE pt_merge_by_source.t_multi_hi_1 PARTITION OF pt_merge_by_source.t_multi_hi FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO pt_merge_by_source.t_plain SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 300) i;
+INSERT INTO pt_merge_by_source.t_range SELECT * FROM pt_merge_by_source.t_plain;
+INSERT INTO pt_merge_by_source.t_list SELECT * FROM pt_merge_by_source.t_plain;
+INSERT INTO pt_merge_by_source.t_hash SELECT * FROM pt_merge_by_source.t_plain;
+INSERT INTO pt_merge_by_source.t_multi SELECT * FROM pt_merge_by_source.t_plain;
+CREATE TABLE pt_merge_by_source.src AS SELECT i AS id, 0 AS grp, 'src_' || i AS val, 1.00::NUMERIC(10,2) AS amount FROM generate_series(1, 400) i WHERE i NOT IN (10, 110, 210) AND i % 100 <> 99;
+$$, prepare = false)
+
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach tbl t_plain t_range t_list t_hash t_multi
+
+# delete the rows that are not in the source
+query I
+MERGE INTO s.pt_merge_by_source.{tbl} AS t USING s.pt_merge_by_source.src AS src ON t.id = src.id
+WHEN NOT MATCHED BY SOURCE AND t.id % 100 = 10 THEN DELETE
+----
+3
+
+query II
+SELECT count(*), sum(id) FROM s.pt_merge_by_source.{tbl}
+----
+297	44820
+
+query I
+SELECT count(*) FROM s.pt_merge_by_source.{tbl} WHERE id IN (10, 110, 210)
+----
+0
+
+# update the rows that are not in the source
+query I
+MERGE INTO s.pt_merge_by_source.{tbl} AS t USING s.pt_merge_by_source.src AS src ON t.id = src.id
+WHEN NOT MATCHED BY SOURCE THEN UPDATE SET val = 'not in source'
+----
+3
+
+query I
+SELECT id FROM s.pt_merge_by_source.{tbl} WHERE val = 'not in source' ORDER BY id
+----
+99
+199
+299
+
+# all the actions
+query I
+MERGE INTO s.pt_merge_by_source.{tbl} AS t USING s.pt_merge_by_source.src AS src ON t.id = src.id
+WHEN MATCHED AND t.id % 50 = 0 THEN UPDATE SET val = src.val, amount = src.amount
+WHEN NOT MATCHED BY TARGET AND src.id > 395 THEN INSERT VALUES (src.id, src.grp, src.val, src.amount)
+WHEN NOT MATCHED BY SOURCE THEN DELETE
+----
+13
+
+query IIT
+SELECT count(*), sum(id), sum(amount) FROM s.pt_merge_by_source.{tbl}
+----
+298	45814	64769.50
+
+query IT
+SELECT id, val FROM s.pt_merge_by_source.{tbl} WHERE val LIKE 'src%' ORDER BY id
+----
+50	src_50
+100	src_100
+150	src_150
+200	src_200
+250	src_250
+300	src_300
+396	src_396
+397	src_397
+398	src_398
+400	src_400
+
+# the table is the same as the plain table
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_merge_by_source.{tbl} EXCEPT SELECT * FROM s.pt_merge_by_source.t_plain)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.pt_merge_by_source.t_plain EXCEPT SELECT * FROM s.pt_merge_by_source.{tbl})
+----
+0
+
+endloop
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA pt_merge_by_source CASCADE')

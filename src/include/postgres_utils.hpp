@@ -85,6 +85,11 @@ struct PostgresType {
 	vector<PostgresType> children;
 };
 
+//! The virtual column "tableoid" of an attached table that has partitions or inheritance children: the OID of the
+//! table that stores the row, read as a BIGINT. It is the second part of the row id of such a table: a ctid is the
+//! position of a row in one table, while these tables return the rows of several tables
+static constexpr column_t POSTGRES_COLUMN_IDENTIFIER_TABLE_OID = UINT64_C(9223372036854775808);
+
 enum class PostgresCopyFormat { AUTO = 0, BINARY = 1, TEXT = 2 };
 
 struct PostgresCopyState {

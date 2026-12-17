@@ -1,0 +1,245 @@
+# name: test/sql/partition/partition_foreign.test
+# description: A partitioned table that has a foreign table as one of its partitions (file_fdw): scans, inserts and statements that are run by Postgres
+# group: [partition]
+
+# The test needs the file_fdw extension of Postgres (contrib) and a user that is allowed to create it and to read
+# the output of a program on the server (a superuser). The extension is created in the schema of the test and is
+# dropped with it, an extension that has been there before the test is not changed.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+# t_foreign_f is a foreign table with one row (id 1001), file_fdw tables are read only
+statement ok
+CALL postgres_execute('pg', $$
+DROP SCHEMA IF EXISTS pt_foreign CASCADE;
+DROP SERVER IF EXISTS pt_foreign_files CASCADE;
+CREATE SCHEMA pt_foreign;
+CREATE EXTENSION IF NOT EXISTS file_fdw SCHEMA pt_foreign;
+CREATE SERVER pt_foreign_files FOREIGN DATA WRAPPER file_fdw;
+CREATE TABLE pt_foreign.t_foreign (id INT, grp INT, val TEXT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);
+CREATE TABLE pt_foreign.t_foreign_1 PARTITION OF pt_foreign.t_foreign FOR VALUES FROM (1) TO (101);
+CREATE TABLE pt_foreign.t_foreign_2 PARTITION OF pt_foreign.t_foreign FOR VALUES FROM (101) TO (201);
+CREATE FOREIGN TABLE pt_foreign.t_foreign_f PARTITION OF pt_foreign.t_foreign FOR VALUES FROM (1001) TO (2001)
+	SERVER pt_foreign_files OPTIONS (program 'echo 1001,1,foreign,1.5', format 'csv');
+INSERT INTO pt_foreign.t_foreign SELECT i, i % 5, 'val_' || i, i * 1.5 FROM generate_series(1, 200) i;
+ANALYZE pt_foreign.t_foreign;
+$$, prepare = false)
+
+statement ok
+CREATE TABLE loc AS SELECT * FROM (VALUES (100), (1001), (1002)) t(id)
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+foreach attach_options READ_ONLY READ_WRITE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, {attach_options})
+
+# the foreign table is a table of the catalog
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'pt_foreign' ORDER BY table_name
+----
+t_foreign
+t_foreign_1
+t_foreign_2
+t_foreign_f
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_foreign.t_foreign
+----
+201	21101	401	30151.50
+
+query IIIT
+SELECT * FROM s.pt_foreign.t_foreign WHERE id >= 200 ORDER BY id
+----
+200	0	val_200	300.00
+1001	1	foreign	1.50
+
+query IT
+SELECT id, val FROM s.pt_foreign.t_foreign WHERE val = 'foreign'
+----
+1001	foreign
+
+query IT
+SELECT id, val FROM s.pt_foreign.t_foreign WHERE id > 1000 AND id < 1500
+----
+1001	foreign
+
+query II
+SELECT grp, count(*) FROM s.pt_foreign.t_foreign GROUP BY grp ORDER BY grp
+----
+0	40
+1	41
+2	40
+3	40
+4	40
+
+query IT
+SELECT id, val FROM s.pt_foreign.t_foreign ORDER BY id DESC LIMIT 2
+----
+1001	foreign
+200	val_200
+
+query IT
+SELECT t.id, t.val FROM s.pt_foreign.t_foreign t JOIN loc ON t.id = loc.id ORDER BY t.id
+----
+100	val_100
+1001	foreign
+
+# the foreign table
+query IIIT
+SELECT * FROM s.pt_foreign.t_foreign_f
+----
+1001	1	foreign	1.50
+
+query I
+SELECT count(*) FROM s.pt_foreign.t_foreign_f WHERE id = 1001 AND val LIKE 'for%'
+----
+1
+
+query I
+SELECT count(*) FROM s.pt_foreign.t_foreign_f a JOIN s.pt_foreign.t_foreign b ON a.id = b.id
+----
+1
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# inserts into the partitions that are tables
+statement ok
+BEGIN
+
+query I
+INSERT INTO s.pt_foreign.t_foreign VALUES (10, 0, 'new', 1), (110, 0, 'new', 1)
+----
+2
+
+query I
+INSERT INTO s.pt_foreign.t_foreign SELECT id, grp, 'copy', amount FROM s.pt_foreign.t_foreign WHERE id BETWEEN 95 AND 105
+----
+11
+
+query II
+SELECT count(*), sum(id) FROM s.pt_foreign.t_foreign
+----
+214	22321
+
+statement ok
+ROLLBACK
+
+# a row for the foreign table
+statement error
+INSERT INTO s.pt_foreign.t_foreign VALUES (1500, 0, 'new', 1)
+----
+cannot insert into foreign table
+
+statement error
+INSERT INTO s.pt_foreign.t_foreign VALUES (10, 0, 'new', 1), (1500, 0, 'new', 1)
+----
+cannot insert into foreign table
+
+statement error
+INSERT INTO s.pt_foreign.t_foreign_f VALUES (1500, 0, 'new', 1)
+----
+cannot insert into foreign table
+
+# a copy of the rows of the foreign table
+statement error
+INSERT INTO s.pt_foreign.t_foreign SELECT * FROM s.pt_foreign.t_foreign_f
+----
+cannot insert into foreign table
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_foreign.t_foreign
+----
+201	21101	401	30151.50
+
+statement ok
+CREATE OR REPLACE TABLE local_copy AS SELECT * FROM s.pt_foreign.t_foreign
+
+query II
+SELECT count(*), sum(id) FROM local_copy
+----
+201	21101
+
+statement ok
+DETACH s
+
+endloop
+
+# statements that are run by Postgres: the foreign table is not a target when the filter of the partition key
+# excludes it
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.pt_foreign.t_foreign WHERE id IN (5, 105)
+----
+2
+
+query I
+UPDATE s.pt_foreign.t_foreign SET val = 'updated' WHERE id < 1000 AND grp = 3
+----
+40
+
+# the row moves to another partition
+query I
+UPDATE s.pt_foreign.t_foreign SET id = id + 100 WHERE id = 6
+----
+1
+
+query III
+SELECT count(*), sum(id), count(*) FILTER (WHERE val = 'updated') FROM s.pt_foreign.t_foreign
+----
+199	21091	40
+
+statement ok
+ROLLBACK
+
+statement error
+DELETE FROM s.pt_foreign.t_foreign WHERE grp = 9
+----
+cannot delete from foreign table
+
+statement error
+UPDATE s.pt_foreign.t_foreign SET val = 'updated' WHERE grp = 9
+----
+cannot update foreign table
+
+statement error
+UPDATE s.pt_foreign.t_foreign SET id = 1500 WHERE id = 6
+----
+foreign table
+
+query IIIT
+SELECT count(*), sum(id), sum(grp), sum(amount) FROM s.pt_foreign.t_foreign
+----
+201	21101	401	30151.50
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('pg', $$
+DROP SERVER IF EXISTS pt_foreign_files CASCADE;
+DROP SCHEMA pt_foreign CASCADE;
+$$, prepare = false)
