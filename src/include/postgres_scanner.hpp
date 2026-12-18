@@ -47,6 +47,9 @@ public:
 	idx_t pages_approx = 0;
 
 	vector<PostgresType> postgres_types;
+	//! The (schema qualified, quoted) names of the column types within Postgres, see PostgresTableEntry - empty
+	//! if not known
+	vector<string> postgres_type_names;
 	vector<string> names;
 	vector<LogicalType> types;
 

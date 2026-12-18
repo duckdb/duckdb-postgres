@@ -1,0 +1,130 @@
+# name: test/sql/storage/attach_filter_pushdown_citext.test
+# description: Filters on a CITEXT column select the rows DuckDB selects, the values are compared as strings
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the citext extension must be available on the server
+require-env HAS_CITEXT
+
+# the setting is read on ATTACH: with remote pushdown (default) the queries that are not plain table scans are
+# written by PostgresSQLWriter, without it the filters are pushed into the table scans
+
+foreach remote_pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {remote_pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'CREATE EXTENSION IF NOT EXISTS citext')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS filter_pushdown_citext')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_citext(id INTEGER, ci CITEXT, c CHAR(5))')
+
+statement ok
+CALL postgres_execute('s', $$INSERT INTO filter_pushdown_citext VALUES (1, 'ok', 'ok'), (2, 'OK', 'ok'), (3, 'Ok', 'no'), (4, NULL, NULL)$$)
+
+statement ok
+CALL postgres_clear_cache()
+
+# CITEXT is read as VARCHAR: Postgres ignores the case when it compares the column, DuckDB compares the strings
+
+# plain table scans: the filter is pushed into the scan with and without remote pushdown
+
+query I rowsort
+SELECT ci FROM s.filter_pushdown_citext WHERE ci = 'ok'
+----
+ok
+
+query I rowsort
+SELECT ci FROM s.filter_pushdown_citext WHERE ci != 'ok'
+----
+OK
+Ok
+
+query I rowsort
+SELECT c FROM s.filter_pushdown_citext WHERE c = 'ok '
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_citext WHERE ci < 'ok'
+----
+2
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_citext WHERE ci >= 'ok'
+----
+1
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_citext WHERE ci IN ('OK', 'oK')
+----
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_citext WHERE ci IS DISTINCT FROM 'Ok'
+----
+1
+2
+4
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_citext WHERE ci > 'OK' AND ci <= 'Ok'
+----
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_citext WHERE ci IS NULL OR ci = 'ok '
+----
+4
+
+query I
+SELECT count(*) FROM s.filter_pushdown_citext WHERE ci = 'ok'
+----
+1
+
+query I
+SELECT id FROM s.filter_pushdown_citext WHERE ci = 'ok' OR ci = 'OK' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.filter_pushdown_citext WHERE ci != 'ok' AND c = 'ok' ORDER BY id
+----
+2
+
+# UPDATE and DELETE: executed in Postgres with remote pushdown, otherwise the rows are found with a table scan
+
+statement ok
+UPDATE s.filter_pushdown_citext SET id = id + 10 WHERE ci = 'OK'
+
+statement ok
+DELETE FROM s.filter_pushdown_citext WHERE ci = 'ok'
+
+query II
+SELECT id, ci FROM s.filter_pushdown_citext ORDER BY id
+----
+3	Ok
+4	NULL
+12	OK
+
+statement ok
+DROP TABLE s.filter_pushdown_citext
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown

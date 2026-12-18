@@ -1,0 +1,421 @@
+# name: test/sql/storage/attach_filter_pushdown_string_types.test
+# description: Filters on the columns that are read as VARCHAR select the rows DuckDB selects, the values are compared as strings
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the setting is read on ATTACH: with remote pushdown (default) the queries that are not plain table scans are
+# written by PostgresSQLWriter, without it the filters are pushed into the table scans
+
+foreach remote_pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {remote_pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS filter_pushdown_string_types')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_string_types(id INTEGER, c CHAR(5), c1 "char", i INET, m MACADDR, j JSON, jb JSONB, v VARCHAR(5), t TEXT)')
+
+statement ok
+CALL postgres_execute('s', $$INSERT INTO filter_pushdown_string_types VALUES
+	(1, 'ok', 'a', '10.0.0.1', '08:00:2b:01:02:03', '{"a": 1}', '{"a": 1}', 'ok', 'ok'),
+	(2, 'ok', 'b', '10.0.0.1/32', '08-00-2b-01-02-03', '{"a":1}', '{"a":1}', 'OK', 'ok '),
+	(3, 'no', 'c', '10.0.0.2/24', '08:00:2b:01:02:04', '{}', '{}', 'no', 'no'),
+	(4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)$$)
+
+statement ok
+CALL postgres_clear_cache()
+
+# the values are read as strings
+
+query IIIIIIIII
+SELECT id, c, c1, i, m, j, jb, v, replace(t, ' ', '_') FROM s.filter_pushdown_string_types ORDER BY id
+----
+1	ok	a	10.0.0.1/32	08:00:2b:01:02:03	{"a": 1}	{"a": 1}	ok	ok
+2	ok	b	10.0.0.1/32	08:00:2b:01:02:03	{"a":1}	{"a": 1}	OK	ok_
+3	no	c	10.0.0.2/24	08:00:2b:01:02:04	{}	{}	no	no
+4	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# CHARACTER(n): the values are read without the trailing blanks. Postgres ignores the trailing blanks of the column
+# and of the constant, DuckDB compares the strings
+
+# plain table scans: the filter is pushed into the scan with and without remote pushdown
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok '
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok'
+----
+1
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c != 'ok '
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c < 'ok '
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c >= 'ok '
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c IN ('ok ', 'no')
+----
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c IN ('ok', 'no     ')
+----
+1
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c IS DISTINCT FROM 'no '
+----
+1
+2
+3
+4
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c > 'no' AND c <= 'ok'
+----
+1
+2
+
+query I
+SELECT count(*) FROM s.filter_pushdown_string_types WHERE c = 'ok '
+----
+0
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c != 'ok ' ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE 'ok ' > c ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c >= 'ok ' OR c = 'no ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c IN ('ok ', 'no') ORDER BY id
+----
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c NOT IN ('ok ', 'no') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c BETWEEN 'no ' AND 'ok' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c BETWEEN 'no' AND 'ok ' ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c IS NOT DISTINCT FROM 'ok ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE CASE WHEN c = 'ok ' THEN TRUE ELSE FALSE END ORDER BY id
+----
+
+# a CHARACTER(n) column is compared with the other columns without the trailing blanks as well
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c = t ORDER BY id
+----
+1
+3
+
+query II
+SELECT a.id, b.id FROM s.filter_pushdown_string_types a JOIN s.filter_pushdown_string_types b ON a.c = b.t AND b.t = 'ok ' ORDER BY 1, 2
+----
+
+# VARCHAR and TEXT columns are compared as before
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE t = 'ok ' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE t = 'ok' OR v = 'ok ' ORDER BY id
+----
+1
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE t >= 'ok '
+----
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE v IN ('ok', 'no ')
+----
+1
+
+# the single-byte "char" type: Postgres compares the first byte of the constant
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c1 = 'ab'
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c1 < 'ab'
+----
+1
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE c1 = 'a' OR c1 >= 'bb' ORDER BY id
+----
+1
+3
+
+# INET and MACADDR (the types that are read with a cast to VARCHAR): Postgres compares the addresses, a constant
+# that is not an address is an error
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE i = '10.0.0.1'
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE i = '10.0.0.1/32'
+----
+1
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE i < '10.0.0.1/32'
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE i >= '10.0.0.1/4'
+----
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE i IN ('10.0.0.2/24', 'not an address')
+----
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE i != '10.0.0.1' AND i IS NOT NULL ORDER BY id
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE m = '08-00-2b-01-02-03'
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE m = '08:00:2b:01:02:03' OR m > 'x'
+----
+1
+2
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE m IN ('08-00-2b-01-02-03', '08:00:2b:01:02:04') ORDER BY id
+----
+3
+
+# JSON has no comparison operators in Postgres, JSONB compares the documents
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE j = '{"a":1}'
+----
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE j != '{"a":1}'
+----
+1
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE j > '{"a": 1}' OR j IN ('{}', 'not a document')
+----
+2
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE j = '{"a": 1}' ORDER BY id
+----
+1
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE jb = '{"a":1}'
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE jb = '{"a": 1}'
+----
+1
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE jb >= '{"a": 1}'
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE jb IN ('{}', 'not a document')
+----
+3
+
+query I
+SELECT id FROM s.filter_pushdown_string_types WHERE jb < '{"a": 1}' OR jb IS NULL ORDER BY id
+----
+4
+
+# several columns
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok' AND i = '10.0.0.1/32' AND jb = '{"a": 1}' AND t = 'ok ' AND id > 0
+----
+2
+
+# a join with a local table is not pushed down as a whole, the filter is pushed into the table scan
+
+statement ok
+CREATE OR REPLACE TABLE filter_pushdown_string_local AS SELECT * FROM range(1, 5) t(id)
+
+query I
+SELECT a.id FROM s.filter_pushdown_string_types a JOIN filter_pushdown_string_local b ON a.id = b.id WHERE a.c = 'ok ' OR a.i = '10.0.0.1' ORDER BY a.id
+----
+
+query I
+SELECT a.id FROM s.filter_pushdown_string_types a JOIN filter_pushdown_string_local b ON a.id = b.id WHERE a.c IN ('no', 'ok ') ORDER BY a.id
+----
+3
+
+# UPDATE and DELETE: executed in Postgres with remote pushdown, otherwise the rows are found with a table scan
+
+statement ok
+UPDATE s.filter_pushdown_string_types SET id = id + 10 WHERE c = 'ok ' OR i = '10.0.0.1'
+
+statement ok
+DELETE FROM s.filter_pushdown_string_types WHERE c = 'no '
+
+statement ok
+DELETE FROM s.filter_pushdown_string_types WHERE m = '08-00-2b-01-02-03'
+
+query I
+SELECT id FROM s.filter_pushdown_string_types ORDER BY id
+----
+1
+2
+3
+4
+
+statement ok
+UPDATE s.filter_pushdown_string_types SET id = id + 10 WHERE c = 'ok' AND jb = '{"a": 1}' AND t = 'ok '
+
+statement ok
+DELETE FROM s.filter_pushdown_string_types WHERE c = 'no'
+
+query I
+SELECT id FROM s.filter_pushdown_string_types ORDER BY id
+----
+1
+4
+12
+
+statement ok
+DROP TABLE s.filter_pushdown_string_types
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# the filters are still pushed into the table scan
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_string_types(id INTEGER, c CHAR(5), i INET)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok '
+----
+physical_plan	<REGEX>:.*Postgres Scan.*Filters: c = 'ok '.*
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_string_types WHERE i = '10.0.0.1'
+----
+physical_plan	<REGEX>:.*Postgres Scan.*Filters: i = '10.0.0.1'.*
+
+# other queries are executed in Postgres as a whole
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok ' ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*CAST\("c" AS TEXT\) = 'ok '.*
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_string_types WHERE c = 'ok' ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*"c" = 'ok'.*
+
+statement ok
+DROP TABLE s.filter_pushdown_string_types
+
+statement ok
+DETACH s
