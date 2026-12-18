@@ -15,12 +15,14 @@
 
 namespace duckdb {
 
+struct PostgresBindData;
+
 class PostgresFilterPushdown {
 public:
 	static bool CanPushExpressionDown(ClientContext &, const LogicalGet &, Expression &expr);
 
 	static string TransformFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
-	                               const vector<string> &names, PostgresInstanceType instance_type);
+	                               const PostgresBindData &bind_data);
 
 private:
 	// TODO

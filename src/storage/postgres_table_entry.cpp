@@ -75,6 +75,7 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 	}
 	result->names = postgres_names;
 	result->postgres_types = postgres_types;
+	result->postgres_type_names = postgres_type_names;
 	result->read_only = transaction.IsReadOnly();
 	result->type_config = PostgresTypeConfig::FromContext(context);
 	PostgresScanFunction::PrepareBind(pg_catalog.GetPostgresVersion(), context, *result,
