@@ -1,7 +1,8 @@
 # name: test/sql/scanner/partitioned_table.test
 # description: Scanning a partitioned table fallbacks to 0 estimate (shown as ~1 row: DuckDB does not show less
-# than 1 row for a scan that is not known to be empty)
 # group: [scanner]
+
+# than 1 row for a scan that is not known to be empty)
 
 require postgres_scanner
 
