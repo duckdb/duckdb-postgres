@@ -203,7 +203,7 @@ unique_ptr<GlobalSinkState> PostgresInsert::GetGlobalSinkStatePlain(ClientContex
 SinkResultType PostgresInsert::SinkCopy(ClientContext &context, DataChunk &chunk, GlobalSinkState &gstate_p) const {
 	auto &gstate = gstate_p.Cast<PostgresInsertCopyGlobalState>();
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
-	auto &connection = transaction.GetConnection();
+	auto &connection = transaction.GetConnection(context);
 	auto &columns = gstate.columns;
 	chunk.Flatten();
 	columns.CheckGeneratedColumns(chunk);
@@ -307,7 +307,7 @@ SinkResultType PostgresInsert::SinkPlain(ClientContext &context, DataChunk &chun
 
 	auto &gstate = gstate_p.Cast<PostgresInsertPlainGlobalState>();
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
-	auto &con = transaction.GetConnection();
+	auto &con = transaction.GetConnection(context);
 	auto &columns = gstate.columns;
 	// cast to varchar
 	if (chunk.ColumnCount() != gstate.varchar_chunk.ColumnCount()) {
@@ -450,7 +450,7 @@ SinkFinalizeType PostgresInsert::FinalizeCopy(Pipeline &pipeline, Event &event, 
 	WriteBufferedRows(context, input.global_state);
 	auto &gstate = input.global_state.Cast<PostgresInsertCopyGlobalState>();
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
-	auto &connection = transaction.GetConnection();
+	auto &connection = transaction.GetConnection(context);
 	gstate.FinishCopyTo(context, connection);
 	// update the approx_num_pages - approximately 8 bytes per column per row
 	idx_t bytes_per_page = 8192;
@@ -467,7 +467,7 @@ SinkFinalizeType PostgresInsert::FinalizePlain(Pipeline &pipeline, Event &event,
 	if (!gstate.insert_values.empty()) {
 		// perform the final insert
 		auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
-		auto &con = transaction.GetConnection();
+		auto &con = transaction.GetConnection(context);
 		con.Execute(context, gstate.base_insert_query + gstate.insert_values);
 	}
 	return SinkFinalizeType::READY;

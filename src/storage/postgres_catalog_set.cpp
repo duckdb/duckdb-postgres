@@ -60,7 +60,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	{
 		lock_guard<mutex> lock(load_lock);
 		// try loading the entry again - maybe there has been a change remotely
-		auto entry = ReloadEntry(transaction, entry_name);
+		auto entry = ReloadEntry(context, transaction, entry_name);
 		{
 			lock_guard<mutex> l(entry_lock);
 			invalidated_entries.erase(entry_name);
@@ -463,7 +463,7 @@ void PostgresCatalogSet::ReloadInvalidatedEntries(ClientContext &context, Postgr
 	}
 	for (idx_t i = 0; i < names.size(); i++) {
 		try {
-			ReloadEntry(transaction, names[i]);
+			ReloadEntry(context, transaction, names[i]);
 		} catch (...) {
 			// keep the entries that were not loaded
 			lock_guard<mutex> l(entry_lock);
@@ -473,7 +473,8 @@ void PostgresCatalogSet::ReloadInvalidatedEntries(ClientContext &context, Postgr
 	}
 }
 
-optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(PostgresTransaction &transaction, const string &name) {
+optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+                                                           const string &name) {
 	throw InternalException("PostgresCatalogSet does not support ReloadEntry");
 }
 
@@ -520,7 +521,7 @@ void PostgresCatalogSet::SetEntryModified(ClientContext &context, PostgresTransa
 	}
 }
 
-void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &info) {
+void PostgresCatalogSet::DropEntry(ClientContext &context, PostgresTransaction &transaction, DropInfo &info) {
 	string drop_query = "DROP ";
 	drop_query += CatalogTypeToString(info.type) + " ";
 	if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
@@ -533,7 +534,7 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 	if (info.cascade) {
 		drop_query += " CASCADE";
 	}
-	transaction.Query(drop_query);
+	transaction.Query(context, drop_query);
 
 	// erase the entry from the catalog set
 	auto name = info.GetQualifiedName().Name().GetIdentifierName();
@@ -541,7 +542,7 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 		lock_guard<mutex> l(entry_lock);
 		entries.erase(name);
 	}
-	SetEntryModified(*transaction.GetContext(), transaction, name, /*dropped=*/true);
+	SetEntryModified(context, transaction, name, /*dropped=*/true);
 }
 
 void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &transaction,

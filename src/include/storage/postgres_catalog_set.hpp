@@ -54,7 +54,7 @@ public:
 	virtual ~PostgresCatalogSet() = default;
 
 	optional_ptr<CatalogEntry> GetEntry(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	void DropEntry(PostgresTransaction &transaction, DropInfo &info);
+	void DropEntry(ClientContext &context, PostgresTransaction &transaction, DropInfo &info);
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
@@ -68,7 +68,8 @@ public:
 		return false;
 	}
 	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
-	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name);
+	virtual optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                               const string &name);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
