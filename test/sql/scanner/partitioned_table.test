@@ -1,6 +1,8 @@
 # name: test/sql/scanner/partitioned_table.test
-# description: Scanning a partitioned table fallbacks to 0 estimate
+# description: Scanning a partitioned table fallbacks to 0 estimate (shown as ~1 row: DuckDB does not show less
 # group: [scanner]
+
+# than 1 row for a scan that is not known to be empty)
 
 require postgres_scanner
 
@@ -20,4 +22,4 @@ SELECT * FROM s.public.part_tbl ORDER BY id
 query II
 EXPLAIN SELECT * FROM s.public.part_tbl
 ----
-physical_plan	<REGEX>:.*~0 rows.*
+physical_plan	<REGEX>:.*Postgres Scan.*~1 row.*

@@ -59,7 +59,7 @@ public:
 			return;
 		}
 		auto &transaction = PostgresTransaction::Get(context, table.catalog);
-		auto result = transaction.Query(GetDeleteSQL(table, table_oid, batch.ctid_list));
+		auto result = transaction.Query(context, GetDeleteSQL(table, table_oid, batch.ctid_list));
 		table.VerifyAffectedRows("DELETE", result->AffectedRows(), batch.row_count);
 		batch.ctid_list = "";
 		batch.row_count = 0;

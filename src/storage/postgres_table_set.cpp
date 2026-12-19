@@ -164,9 +164,9 @@ static bool ReadHasChildren(PostgresResult &result, idx_t row) {
 	return result.GetBool(row, 16);
 }
 
-void PostgresTableSet::AddColumn(optional_ptr<PostgresTransaction> transaction,
-                                 optional_ptr<PostgresSchemaEntry> schema, const PostgresTypeConfig &type_config,
-                                 PostgresResult &result, idx_t row, PostgresTableInfo &table_info) {
+void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_ptr<PostgresSchemaEntry> schema,
+                                 const PostgresTypeConfig &type_config, PostgresResult &result, idx_t row,
+                                 PostgresTableInfo &table_info) {
 	PostgresTypeData type_info;
 	idx_t column_index = 3;
 	auto column_name = result.GetString(row, column_index);
@@ -185,7 +185,7 @@ void PostgresTableSet::AddColumn(optional_ptr<PostgresTransaction> transaction,
 	string default_value;
 
 	PostgresType postgres_type;
-	auto column_type = PostgresUtils::TypeToLogicalType(transaction, schema, type_config, type_info, postgres_type);
+	auto column_type = PostgresUtils::TypeToLogicalType(context, schema, type_config, type_info, postgres_type);
 	table_info.postgres_types.push_back(std::move(postgres_type));
 	table_info.postgres_names.push_back(column_name);
 	string type_name =
@@ -245,7 +245,7 @@ void PostgresTableSet::AddConstraint(PostgresResult &result, idx_t row, Postgres
 	create_info.constraints.push_back(make_uniq<UniqueConstraint>(std::move(columns), constraint_type == "p"));
 }
 
-void PostgresTableSet::AddColumnOrConstraint(optional_ptr<PostgresTransaction> transaction,
+void PostgresTableSet::AddColumnOrConstraint(optional_ptr<ClientContext> context,
                                              optional_ptr<PostgresSchemaEntry> schema,
                                              const PostgresTypeConfig &type_config, PostgresResult &result, idx_t row,
                                              PostgresTableInfo &table_info) {
@@ -253,15 +253,16 @@ void PostgresTableSet::AddColumnOrConstraint(optional_ptr<PostgresTransaction> t
 		// constraint
 		AddConstraint(result, row, table_info);
 	} else {
-		AddColumn(transaction, schema, type_config, result, row, table_info);
+		AddColumn(context, schema, type_config, result, row, table_info);
 	}
 }
 
-void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end) {
+void PostgresTableSet::CreateEntries(ClientContext &context, PostgresTransaction &transaction, PostgresResult &result,
+                                     idx_t start, idx_t end) {
 	vector<unique_ptr<PostgresTableInfo>> tables;
 	unique_ptr<PostgresTableInfo> info;
 
-	auto type_config = PostgresTypeConfig::FromContext(transaction.GetContext());
+	auto type_config = PostgresTypeConfig::FromContext(context);
 	for (idx_t row = start; row < end; row++) {
 		auto table_name = result.GetString(row, 1);
 		if (!info || info->GetTableName() != table_name) {
@@ -276,7 +277,7 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 				info->create_info->comment = Value(result.GetString(row, 14));
 			}
 		}
-		AddColumnOrConstraint(&transaction, &schema, type_config, result, row, *info);
+		AddColumnOrConstraint(&context, &schema, type_config, result, row, *info);
 	}
 	if (info) {
 		tables.push_back(std::move(info));
@@ -289,7 +290,7 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	if (table_result) {
-		CreateEntries(transaction, table_result->GetResult(), table_result->start, table_result->end);
+		CreateEntries(context, transaction, table_result->GetResult(), table_result->start, table_result->end);
 		table_result.reset();
 	} else {
 		auto query = PostgresUtils::UseInformationSchemaIntrospection(context)
@@ -300,14 +301,14 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		auto result = RunLoadQuery(context, transaction, query);
 		auto rows = result->Count();
 
-		CreateEntries(transaction, *result, 0, rows);
+		CreateEntries(context, transaction, *result, 0, rows);
 	}
 }
 
 unique_ptr<PostgresResult> PostgresTableSet::RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
                                                           const string &query) {
 	if (StalenessMode(context) == PostgresStalenessMode::NONE) {
-		return transaction.Query(query);
+		return transaction.Query(context, query);
 	}
 	// on the connection that reads the markers of the tables
 	auto results = transaction.ExecuteCatalogQueries(context, query);
@@ -384,17 +385,16 @@ void PostgresTableSet::VerifyPreloadedEntries(const PostgresStalenessCheck &chec
 	}
 }
 
-unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
-                                                             PostgresSchemaEntry &schema, const string &table_name,
-                                                             PostgresResult &result) {
+unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &context, PostgresSchemaEntry &schema,
+                                                             const string &table_name, PostgresResult &result) {
 	auto rows = result.Count();
 	if (rows == 0) {
 		return nullptr;
 	}
 	auto table_info = make_uniq<PostgresTableInfo>(schema, table_name);
-	auto type_config = PostgresTypeConfig::FromContext(transaction.GetContext());
+	auto type_config = PostgresTypeConfig::FromContext(context);
 	for (idx_t row = 0; row < rows; row++) {
-		AddColumnOrConstraint(&transaction, &schema, type_config, result, row, *table_info);
+		AddColumnOrConstraint(&context, &schema, type_config, result, row, *table_info);
 	}
 	table_info->approx_num_pages = result.IsNull(0, 2) ? 0 : result.GetInt64(0, 2);
 	table_info->has_children = ReadHasChildren(result, 0);
@@ -405,18 +405,17 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction
 	return table_info;
 }
 
-static string GetTableInfoQuery(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
-                                const string &table_name) {
-	return PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext())
+static string GetTableInfoQuery(ClientContext &context, PostgresSchemaEntry &schema, const string &table_name) {
+	return PostgresUtils::UseInformationSchemaIntrospection(context)
 	           ? PostgresTableSet::GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), table_name)
 	           : PostgresTableSet::GetInitializeQuery(schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
 	                                                  schema.name.GetIdentifierName(), table_name);
 }
 
-unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
+unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &context, PostgresTransaction &transaction,
                                                              PostgresSchemaEntry &schema, const string &table_name) {
-	auto result = transaction.Query(GetTableInfoQuery(transaction, schema, table_name));
-	return GetTableInfo(transaction, schema, table_name, *result);
+	auto result = transaction.Query(context, GetTableInfoQuery(context, schema, table_name));
+	return GetTableInfo(context, schema, table_name, *result);
 }
 
 unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &context, PostgresConnection &connection,
@@ -443,10 +442,10 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 	return table_info;
 }
 
-optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name) {
-	auto &context = *transaction.GetContext();
+optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+                                                         const string &table_name) {
 	auto mode = StalenessMode(context);
-	auto query = GetTableInfoQuery(transaction, schema, table_name);
+	auto query = GetTableInfoQuery(context, schema, table_name);
 	unique_ptr<PostgresTableInfo> table_info;
 	PostgresStalenessCheck check;
 	if (mode == PostgresStalenessMode::PER_ENTRY) {
@@ -454,10 +453,10 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 		unique_ptr<PostgresResult> result;
 		check =
 		    RunStalenessCheck(context, transaction, table_name, /*use_transaction_connection=*/true, query, &result);
-		table_info = GetTableInfo(transaction, schema, table_name, *result);
+		table_info = GetTableInfo(context, schema, table_name, *result);
 	} else {
 		auto result = RunLoadQuery(context, transaction, query);
-		table_info = GetTableInfo(transaction, schema, table_name, *result);
+		table_info = GetTableInfo(context, schema, table_name, *result);
 	}
 	EraseEntry(table_name);
 	if (!table_info) {
@@ -593,12 +592,13 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 	return ss.str();
 }
 
-optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info) {
+optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(ClientContext &context, PostgresTransaction &transaction,
+                                                         BoundCreateTableInfo &info) {
 	auto create_sql = GetPostgresCreateTable(info.Base());
-	transaction.Query(create_sql);
+	transaction.Query(context, create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));
-	SetEntryModified(*transaction.GetContext(), transaction, result->name.GetIdentifierName(), /*dropped=*/false);
+	SetEntryModified(context, transaction, result->name.GetIdentifierName(), /*dropped=*/false);
 	return result;
 }
 
@@ -632,7 +632,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	string sql = GetAlterTablePrefix(context, transaction, info.GetQualifiedName().Name().GetIdentifierName());
 	sql += " RENAME TO ";
 	sql += PostgresUtils::WriteIdentifier(info.new_table_name.GetIdentifierName());
-	transaction.Query(sql);
+	transaction.Query(context, sql);
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, RenameColumnInfo &info) {
@@ -644,7 +644,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	sql += " TO ";
 	sql += PostgresUtils::WriteIdentifier(info.new_name.GetIdentifierName());
 
-	transaction.Query(sql);
+	transaction.Query(context, sql);
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, AddColumnInfo &info) {
@@ -669,7 +669,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 		sql += sql_str;
 	}
 
-	transaction.Query(sql);
+	transaction.Query(context, sql);
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, RemoveColumnInfo &info) {
@@ -681,7 +681,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	}
 	string column_name = GetAlterTableColumnName(info.removed_column.GetIdentifierName(), entry);
 	sql += PostgresUtils::WriteIdentifier(column_name);
-	transaction.Query(sql);
+	transaction.Query(context, sql);
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &alter) {

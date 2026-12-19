@@ -99,7 +99,7 @@ static bool IsInterrupted(optional_ptr<ClientContext> context) {
 		return false;
 	}
 	try {
-		context->BlockingInterruptCheck();
+		context->InterruptCheck();
 	} catch (...) {
 		return true;
 	}
@@ -195,7 +195,7 @@ void PostgresConnection::CloseInternal() {
 void PostgresConnection::ThrowInterrupted(optional_ptr<ClientContext> context) {
 	if (context) {
 		// throws the error of the interrupt or of the timeout
-		context->BlockingInterruptCheck();
+		context->InterruptCheck();
 	}
 	throw InterruptException();
 }
