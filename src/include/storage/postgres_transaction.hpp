@@ -49,6 +49,8 @@ public:
 	//! only its own connection sees that
 	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
+	//! The query number of the query that runs in the client context
+	static idx_t GetActiveQuery(ClientContext &context);
 	static string GetBeginTransactionQuery(PostgresIsolationLevel isolation_level, AccessMode access_mode);
 
 	optional_ptr<CatalogEntry> ReferenceEntry(shared_ptr<CatalogEntry> &entry);
@@ -71,10 +73,10 @@ public:
 	void SetOwnChange(PostgresCatalogSet &catalog_set, const string &name);
 
 	//! Remembers an entry that the active statement has looked up by name
-	void RecordLookup(PostgresCatalogSet &catalog_set, const string &name);
+	void RecordLookup(ClientContext &context, PostgresCatalogSet &catalog_set, const string &name);
 	//! Removes the entries that the active statement has looked up from the cache - it has failed with an error
 	//! that an entry that is not the same in Postgres any more can cause. Returns the number of removed entries
-	idx_t InvalidateStatementLookups();
+	idx_t InvalidateStatementLookups(ClientContext &context);
 
 	//! Locks the connection of the transaction for a use that spans more than one request - e.g. a COPY, which
 	//! another scan of the same statement must not interleave with
@@ -114,7 +116,7 @@ private:
 	//! Retrieves the connection **without** starting a transaction if none is active
 	PostgresConnection &GetConnectionRaw();
 	//! Whether the catalog queries of the transaction see everything that was committed before the active statement
-	bool SeesCurrentCatalog();
+	bool SeesCurrentCatalog(ClientContext &context);
 	//! Whether the transaction has written something in Postgres, or that is not known
 	bool HasWritten(ClientContext &context);
 

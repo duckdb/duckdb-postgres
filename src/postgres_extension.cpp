@@ -69,7 +69,7 @@ public:
 				}
 				auto transaction = Transaction::TryGet(context, *db);
 				if (transaction) {
-					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
+					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups(context);
 				}
 			}
 		} catch (...) { // NOLINT

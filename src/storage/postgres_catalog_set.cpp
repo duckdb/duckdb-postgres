@@ -48,7 +48,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 		if (entry) {
 			auto result = transaction.ReferenceEntry(*entry);
 			if (SupportReload()) {
-				transaction.RecordLookup(*this, entry_name);
+				transaction.RecordLookup(context, *this, entry_name);
 			}
 			return result;
 		}
@@ -66,7 +66,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 			invalidated_entries.erase(entry_name);
 		}
 		if (entry) {
-			transaction.RecordLookup(*this, entry_name);
+			transaction.RecordLookup(context, *this, entry_name);
 			return entry;
 		}
 	}
@@ -83,7 +83,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 		return nullptr;
 	}
 	auto result = transaction.ReferenceEntry(*entry);
-	transaction.RecordLookup(*this, entry_name);
+	transaction.RecordLookup(context, *this, entry_name);
 	return result;
 }
 
@@ -272,7 +272,7 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	// the entry is checked once per statement: a check that has started after the statement covers everything that
 	// was committed before the statement
-	idx_t query_number = transaction.active_query;
+	idx_t query_number = PostgresTransaction::GetActiveQuery(context);
 	string entry_name;
 	string entry_snapshot;
 	{
@@ -341,7 +341,7 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 	if (mode == PostgresStalenessMode::NONE) {
 		return;
 	}
-	idx_t query_number = transaction.active_query;
+	idx_t query_number = PostgresTransaction::GetActiveQuery(context);
 	{
 		lock_guard<mutex> l(entry_lock);
 		if (!is_loaded || set_checked_at > query_number) {

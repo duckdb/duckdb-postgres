@@ -1,5 +1,6 @@
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/transaction/transaction_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_catalog_set.hpp"
@@ -96,7 +97,7 @@ PostgresConnection &PostgresTransaction::GetConnection(ClientContext &context) {
 	lock_guard<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
-		started_query = active_query;
+		started_query = GetActiveQuery(context);
 		string query = GetBeginTransactionQuery();
 		con.Execute(context, query);
 	}
@@ -120,7 +121,7 @@ unique_ptr<PostgresResult> PostgresTransaction::Query(ClientContext &context, co
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
-		started_query = active_query;
+		started_query = GetActiveQuery(context);
 		string transaction_start = GetBeginTransactionQuery();
 		transaction_start += ";\n";
 		return con.Query(context, transaction_start + query);
@@ -145,7 +146,7 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientCon
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
-		started_query = active_query;
+		started_query = GetActiveQuery(context);
 		string transaction_start = GetBeginTransactionQuery();
 		transaction_start += ";\n";
 		return con.ExecuteQueries(context, transaction_start + queries);
@@ -154,7 +155,7 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientCon
 	return con.ExecuteQueries(context, queries);
 }
 
-bool PostgresTransaction::SeesCurrentCatalog() {
+bool PostgresTransaction::SeesCurrentCatalog(ClientContext &context) {
 	lock_guard<mutex> guard(transaction_state_lock);
 	if (transaction_state != PostgresTransactionState::TRANSACTION_STARTED) {
 		// the first query takes the snapshot
@@ -165,7 +166,7 @@ bool PostgresTransaction::SeesCurrentCatalog() {
 		return true;
 	}
 	// the snapshot was taken by the active statement
-	return started_query == active_query;
+	return started_query == GetActiveQuery(context);
 }
 
 bool PostgresTransaction::HasWritten(ClientContext &context) {
@@ -195,7 +196,7 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 
 vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(ClientContext &context,
                                                                               const string &queries) {
-	if (SeesCurrentCatalog() || HasWritten(context)) {
+	if (SeesCurrentCatalog(context) || HasWritten(context)) {
 		return ExecuteQueries(context, queries);
 	}
 	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
@@ -251,8 +252,8 @@ void PostgresTransaction::SetOwnChange(PostgresCatalogSet &catalog_set, const st
 	entry.checked_at = MAXIMUM_QUERY_ID;
 }
 
-void PostgresTransaction::RecordLookup(PostgresCatalogSet &catalog_set, const string &name) {
-	idx_t query_number = active_query;
+void PostgresTransaction::RecordLookup(ClientContext &context, PostgresCatalogSet &catalog_set, const string &name) {
+	idx_t query_number = GetActiveQuery(context);
 	lock_guard<mutex> l(staleness_lock);
 	if (statement_lookups_query != query_number) {
 		statement_lookups.clear();
@@ -266,8 +267,8 @@ void PostgresTransaction::RecordLookup(PostgresCatalogSet &catalog_set, const st
 	statement_lookups.emplace_back(catalog_set, name);
 }
 
-idx_t PostgresTransaction::InvalidateStatementLookups() {
-	idx_t query_number = active_query;
+idx_t PostgresTransaction::InvalidateStatementLookups(ClientContext &context) {
+	idx_t query_number = GetActiveQuery(context);
 	vector<pair<reference<PostgresCatalogSet>, string>> lookups;
 	{
 		lock_guard<mutex> l(staleness_lock);
@@ -301,6 +302,10 @@ string PostgresTransaction::GetTemporarySchema(ClientContext &context) {
 		temporary_schema = result->GetString(0, 0);
 	}
 	return temporary_schema;
+}
+
+idx_t PostgresTransaction::GetActiveQuery(ClientContext &context) {
+	return context.transaction.GetActiveQuery();
 }
 
 PostgresTransaction &PostgresTransaction::Get(ClientContext &context, Catalog &catalog) {
