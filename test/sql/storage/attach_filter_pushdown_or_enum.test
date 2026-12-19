@@ -46,4 +46,4 @@ SELECT id FROM s.filter_pushdown_or_enum WHERE id = 1 OR id = 3 ORDER BY id
 query II
 EXPLAIN SELECT id FROM s.filter_pushdown_or_enum WHERE id = 1 OR id = 3
 ----
-physical_plan	<REGEX>:.*Postgres Scan.*Filters:.*id = 1.*id = 3.*
+physical_plan	<REGEX>:.*Postgres Scan.*Filters:.*id IN \(1, 3\).*
