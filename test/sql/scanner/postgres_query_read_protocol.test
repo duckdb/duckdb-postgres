@@ -6,6 +6,11 @@ require postgres_scanner
 
 require-env POSTGRES_TEST_DATABASE_AVAILABLE
 
+# the server type is faked with a search_path in the startup options: with a pooler in the transaction mode
+# (PgBouncer) the pooler sets it on the server connections, and does not know when a connection that is returned to
+# the pool resets it (DISCARD ALL) before Postgres 18 - the next client with the same search_path does not get it
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
 statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
