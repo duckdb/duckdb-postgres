@@ -152,11 +152,6 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreatePragmaFunction(CatalogTran
 	throw BinderException("Postgres databases do not support creating pragma functions");
 }
 
-optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateCollation(CatalogTransaction transaction,
-                                                                CreateCollationInfo &info) {
-	throw BinderException("Postgres databases do not support creating collations");
-}
-
 void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
 	if (info.type != AlterType::ALTER_TABLE) {
 		throw BinderException("Only altering tables is supported for now");
