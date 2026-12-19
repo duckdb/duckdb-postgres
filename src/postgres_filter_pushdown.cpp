@@ -1,4 +1,5 @@
 #include "postgres_filter_pushdown.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "postgres_scanner.hpp"
 #include "postgres_utils.hpp"
 
@@ -186,7 +187,10 @@ static string TransformColumnFilter(const dbconnector::table_scan::FilterPushdow
 	return table_scan::FilterPushdown::TransformFilterExpression(config, quoted_name + string_cast, *double_expr);
 }
 
-bool PostgresFilterPushdown::CanPushExpressionDown(ClientContext &, const LogicalGet &, Expression &expr) {
+bool PostgresFilterPushdown::CanPushExpressionDown(ClientContext &, const LogicalGet &get, Expression &expr) {
+	if (!get.GetExpressionColumn(expr).IsValid()) {
+		return false;
+	}
 	using dbconnector::table_scan::FilterPushdown;
 
 	auto config = CreatePostgresConfig();
