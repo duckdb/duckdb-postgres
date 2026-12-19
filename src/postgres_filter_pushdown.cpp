@@ -204,7 +204,7 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		return string();
 	}
 	string result;
-	for (auto &entry : *filters) {
+	for (auto &entry : filters->ColumnFilters()) {
 		string column_name;
 		auto column_id = column_ids[entry.GetIndex()];
 		if (IsVirtualColumn(column_id)) {
