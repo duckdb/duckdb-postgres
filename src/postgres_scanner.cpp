@@ -704,7 +704,7 @@ double PostgresScanProgress(ClientContext &context, const FunctionData *bind_dat
 	return MinValue<double>(100, progress);
 }
 
-static void PostgresScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data_p,
+static void PostgresScanSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data_p,
                                   const BoundTableFunction &function) {
 	throw NotImplementedException("PostgresScanSerialize");
 }

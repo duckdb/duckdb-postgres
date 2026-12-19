@@ -560,7 +560,7 @@ void PostgresCatalog::MaterializePostgresScans(PhysicalOperator &op) {
 	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
 		auto &table_scan = op.Cast<PhysicalTableScan>();
 		if (PostgresCatalog::IsPostgresScan(table_scan.function.GetName().GetIdentifierName())) {
-			auto &bind_data = table_scan.bind_data->Cast<PostgresBindData>();
+			auto &bind_data = table_scan.bind_data.write().Cast<PostgresBindData>();
 			bind_data.requires_materialization = true;
 			bind_data.max_threads = 1;
 			bind_data.can_use_main_thread = true;
