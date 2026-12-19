@@ -67,7 +67,7 @@ PostgresBinaryCopyFunction::PostgresBinaryWriteInitializeGlobal(ClientContext &c
                                                                 const string &file_path) {
 	auto result = make_uniq<PostgresBinaryCopyGlobalState>(context);
 	auto &fs = FileSystem::GetFileSystem(context);
-	result->file_writer = make_uniq<BufferedFileWriter>(fs, file_path);
+	result->file_writer = make_uniq<BufferedFileWriter>(fs, context, file_path);
 	// write the header
 	result->WriteHeader();
 	return std::move(result);
