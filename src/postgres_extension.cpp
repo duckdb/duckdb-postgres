@@ -91,7 +91,8 @@ private:
 class PostgresExtensionCallback : public ExtensionCallback {
 public:
 	void OnConnectionOpened(ClientContext &context) override {
-		context.GetContext().GetRegisteredState().Insert("postgres_extension", make_shared_ptr<PostgresExtensionState>());
+		context.GetContext().GetRegisteredState().Insert("postgres_extension",
+		                                                 make_shared_ptr<PostgresExtensionState>());
 	}
 };
 
@@ -352,7 +353,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	ExtensionCallback::Register(config, make_shared_ptr<PostgresExtensionCallback>());
 	for (auto &connection : ConnectionManager::Get(loader.GetDatabaseInstance()).GetConnectionList()) {
-		connection->GetContext().GetRegisteredState().Insert("postgres_extension", make_shared_ptr<PostgresExtensionState>());
+		connection->GetContext().GetRegisteredState().Insert("postgres_extension",
+		                                                     make_shared_ptr<PostgresExtensionState>());
 	}
 
 	auto &instance = loader.GetDatabaseInstance();

@@ -7,7 +7,6 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 
-
 #include "postgres_scanner.hpp"
 #include "storage/postgres_index_set.hpp"
 #include "storage/postgres_schema_entry.hpp"

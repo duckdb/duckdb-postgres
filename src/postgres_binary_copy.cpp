@@ -74,7 +74,8 @@ PostgresBinaryCopyFunction::PostgresBinaryWriteInitializeGlobal(ClientContext &c
 }
 
 unique_ptr<LocalFunctionData>
-PostgresBinaryCopyFunction::PostgresBinaryWriteInitializeLocal(ExecutionContext &context, const FunctionData &bind_data_p) {
+PostgresBinaryCopyFunction::PostgresBinaryWriteInitializeLocal(ExecutionContext &context,
+                                                               const FunctionData &bind_data_p) {
 	return make_uniq<LocalFunctionData>();
 }
 
