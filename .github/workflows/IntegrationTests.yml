@@ -491,4 +491,5 @@ jobs:
       shell: bash
       run: |
         psql -d postgresscanner -c "SELECT * FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
-        ./build/release/test/unittest
+        # on Windows the test runner is generated as unittest.py (with unittest.bat that calls it)
+        python ./build/release/test/unittest.py
