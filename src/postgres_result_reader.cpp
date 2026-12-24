@@ -1,5 +1,6 @@
 #include "postgres_result_reader.hpp"
 
+#include "postgres_column_check.hpp"
 #include "postgres_connection.hpp"
 #include "postgres_prepared_statement.hpp"
 #include "postgres_scanner.hpp"
@@ -30,6 +31,8 @@ void PostgresResultReader::BeginStream(ClientContext &context, const string &sql
 	stream.reset();
 	result.reset();
 	row_offset = 0;
+	check_types = bind_data.check_column_types;
+	text_format = format == 0;
 	// the unnamed statement may have been replaced since bind (by a preliminary query, for example), never execute it
 	if (prepared_statement && !prepared_statement->IsDestroyed() && !prepared_statement->IsUnnamed() &&
 	    prepared_statement->GetQuery() == sql) {
@@ -60,6 +63,10 @@ bool PostgresResultReader::NextResultChunk() {
 	}
 	result = stream->Next();
 	if (result) {
+		if (check_types) {
+			PostgresColumnCheck::VerifyScanResult(bind_data, column_ids, result->res, text_format);
+			check_types = false;
+		}
 		return true;
 	}
 	stream.reset();

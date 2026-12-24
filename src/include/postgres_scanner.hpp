@@ -50,6 +50,9 @@ public:
 	//! The (schema qualified, quoted) names of the column types within Postgres, see PostgresTableEntry - empty
 	//! if not known
 	vector<string> postgres_type_names;
+	//! The types of the columns within Postgres when the table was loaded, see PostgresTableEntry, or when the query
+	//! was described
+	vector<PostgresColumnType> postgres_column_types;
 	vector<string> names;
 	vector<LogicalType> types;
 
@@ -62,6 +65,12 @@ public:
 	bool read_only = true;
 	bool emit_ctid = false;
 	bool use_transaction = true;
+	//! Check that the types of the columns have not changed since the table was loaded / the query was bound, see
+	//! PostgresColumnCheck
+	bool check_column_types = false;
+	//! postgres_query: the transaction that has described the query. The tables of the query stay locked until its
+	//! end, only a prepared statement can find other types: it is executed in later transactions
+	transaction_t bind_transaction = 0;
 	bool use_text_protocol = false;
 	//! Plain queries with binary results are used, but a scan falls back to the text protocol when it reads a column
 	//! that can only be read using the text protocol

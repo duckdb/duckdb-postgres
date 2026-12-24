@@ -17,6 +17,7 @@
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/parser/tableref.hpp"
+#include "postgres_column_check.hpp"
 
 namespace duckdb {
 class BaseTableRef;
@@ -80,6 +81,8 @@ struct PostgresWriterResult {
 	bool requires_time_zone = false;
 	//! The cached catalog entries that are modified by the statement
 	vector<PostgresCacheInvalidation> invalidations;
+	//! The columns of the tables that the query was written for, their types are checked before it is executed
+	unique_ptr<PostgresColumnCheck> column_check;
 };
 
 //! Serializes a parsed query tree into Postgres SQL.

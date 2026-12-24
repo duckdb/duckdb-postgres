@@ -1,0 +1,607 @@
+# name: test/sql/storage/attach_check_column_types_write.test
+# description: INSERT, UPDATE and MERGE INTO fail when the type of a column was changed in Postgres since the table was cached (issue #594)
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+# the tables are not checked before they are bound
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+CREATE TABLE local_values AS SELECT 1 AS id, 42::BIGINT AS i, 1.7::DOUBLE AS d, 1.2345::DECIMAL(12,4) AS n, 'abcd' AS v
+
+foreach pushdown false true
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach query_mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+# a value that both types can store: a binary COPY has stored 2.08e-322
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+INSERT INTO s.public.write_types (id, b) SELECT 2, i FROM local_values
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+INSERT INTO s.public.write_types (id, b) SELECT 2, i FROM local_values
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	7.0	7.0000	0
+2	42.0	NULL	NULL
+
+# the value was rounded
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+INSERT INTO s.public.write_types (id, b) VALUES (2, 1.7)
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+INSERT INTO s.public.write_types (id, b) VALUES (2, 1.7)
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	7.0	7.0000	0
+2	1.7	NULL	NULL
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+INSERT INTO s.public.write_types (id, n) SELECT 2, n FROM local_values
+----
+The type of the column "n" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not DECIMAL(10,2) any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+INSERT INTO s.public.write_types (id, n) SELECT 2, n FROM local_values
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	7.0	7.0000	0
+2	NULL	1.2345	NULL
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+UPDATE s.public.write_types SET b = 1.7 WHERE id = 1
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+UPDATE s.public.write_types SET b = 1.7 WHERE id = 1
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	1.7	7.0000	0
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+UPDATE s.public.write_types SET b = d FROM local_values WHERE local_values.id = write_types.id
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+UPDATE s.public.write_types SET b = d FROM local_values WHERE local_values.id = write_types.id
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	1.7	7.0000	0
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+MERGE INTO s.public.write_types t USING (SELECT 1 AS id, 1.7::DOUBLE AS d) l ON (t.id = l.id) WHEN MATCHED THEN UPDATE SET b = l.d
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+MERGE INTO s.public.write_types t USING (SELECT 1 AS id, 1.7::DOUBLE AS d) l ON (t.id = l.id) WHEN MATCHED THEN UPDATE SET b = l.d
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	1.7	7.0000	0
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+MERGE INTO s.public.write_types t USING (SELECT 5 AS id, 1.7::DOUBLE AS d) l ON (t.id = l.id) WHEN NOT MATCHED THEN INSERT (id, b) VALUES (l.id, l.d)
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+MERGE INTO s.public.write_types t USING (SELECT 5 AS id, 1.7::DOUBLE AS d) l ON (t.id = l.id) WHEN NOT MATCHED THEN INSERT (id, b) VALUES (l.id, l.d)
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	7.0	7.0000	0
+5	1.7	NULL	NULL
+
+# the first value of the column is not in the first rows
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+INSERT INTO s.public.write_types (id, b) SELECT 2, CASE WHEN x = 5000 THEN 3 END FROM range(5001) r(x) WHERE x = 5000 OR x % 100 = 0
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+INSERT INTO s.public.write_types (id, b) SELECT 2, CASE WHEN x = 5000 THEN 3 END FROM range(5001) r(x) WHERE x = 5000 OR x % 100 = 0
+
+query II
+SELECT count(*), sum(b) FROM postgres_query('ext', 'SELECT * FROM write_types WHERE id = 2')
+----
+51	3.0
+
+# columns that get no value and rows that are deleted are not checked
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement ok
+INSERT INTO s.public.write_types (id) VALUES (2)
+
+statement ok
+INSERT INTO s.public.write_types (id, b) VALUES (3, NULL)
+
+statement ok
+DELETE FROM s.public.write_types WHERE id = 1
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+
+# disabled
+statement ok
+SET pg_check_column_types = FALSE
+
+statement ok
+INSERT INTO s.public.write_types (id, b) VALUES (4, 1.7)
+
+query I
+SELECT b = 1.7 FROM postgres_query('ext', 'SELECT * FROM write_types WHERE id = 4')
+----
+false
+
+statement ok
+RESET pg_check_column_types
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+# a prepared statement
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+PREPARE stale_insert AS INSERT INTO s.public.write_types (id, b) SELECT 2, i FROM local_values
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+EXECUTE stale_insert
+----
+it is not BIGINT any more
+
+statement ok
+DEALLOCATE stale_insert
+
+endloop
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a binary COPY has stored the characters as an INTEGER
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+INSERT INTO s.public.write_types (id, v) SELECT 2, v FROM local_values
+----
+it is not VARCHAR any more
+
+query I
+SELECT count(*) FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1
+
+# an UPDATE has no conversion from VARCHAR: Postgres reports the error, the next statement uses the new type
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+UPDATE s.public.write_types SET v = '5' WHERE id = 1
+----
+is of type integer but expression is of type character varying
+
+statement ok
+UPDATE s.public.write_types SET v = '5' WHERE id = 1
+
+query I
+SELECT v FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+5
+
+# types that are written in the same way
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN v TYPE VARCHAR(20)')
+
+statement ok
+INSERT INTO s.public.write_types (id, v) SELECT 2, v FROM local_values
+
+statement ok
+UPDATE s.public.write_types SET v = 'y' WHERE id = 1
+
+query II
+SELECT id, v FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	y
+2	abcd
+
+# text and plain inserts
+foreach setting pg_use_binary_copy=false pg_use_text_protocol=true
+
+statement ok
+SET {setting}
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS write_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE write_types (id INTEGER, b BIGINT, n NUMERIC(10,2), v TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO write_types VALUES (1, 7, 7, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT * FROM s.public.write_types ORDER BY id
+----
+1	7	7.00	x
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE write_types ALTER COLUMN b TYPE DOUBLE PRECISION, ALTER COLUMN n TYPE NUMERIC(12,4), ALTER COLUMN v TYPE INTEGER USING 0')
+
+statement error
+INSERT INTO s.public.write_types (id, b) SELECT 2, d FROM local_values
+----
+The type of the column "b" of the Postgres table "public"."write_types" was changed since the table was loaded into the catalog, it is not BIGINT any more
+
+# nothing was written, and the table was removed from the cache
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types')
+----
+1	7.0	7.0000	0
+
+statement ok
+INSERT INTO s.public.write_types (id, b) SELECT 2, d FROM local_values
+
+query IIII
+SELECT * FROM postgres_query('ext', 'SELECT * FROM write_types ORDER BY id')
+----
+1	7.0	7.0000	0
+2	1.7	NULL	NULL
+
+statement ok
+RESET pg_use_binary_copy
+
+statement ok
+RESET pg_use_text_protocol
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE write_types')
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

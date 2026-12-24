@@ -779,10 +779,26 @@ PGresult *PostgresConnection::DescribePrepared(ClientContext &context, const str
 	return GetLastResult(context);
 }
 
-bool PostgresConnection::PrepareAndDescribeUnnamed(ClientContext &context, const string &sql, PGresult *&prepare_result,
-                                                   PGresult *&describe_result) {
-	prepare_result = nullptr;
-	describe_result = nullptr;
+void PostgresConnection::PrepareAndDescribe(ClientContext &context, vector<PostgresDescribeCommand> &commands) {
+	if (PostgresConnection::DebugPrintQueries()) {
+		for (auto &command : commands) {
+			Printer::Print("PREPARE " + (command.name.empty() ? "<unnamed>" : command.name) + ": " + command.sql +
+			               "\n");
+		}
+	}
+	if (PipelinePrepareAndDescribe(context, commands)) {
+		return;
+	}
+	for (auto &command : commands) {
+		command.prepare_result = make_uniq<PostgresResult>(Prepare(context, command.name, command.sql));
+		if (PQresultStatus(command.prepare_result->res) != PGRES_COMMAND_OK) {
+			return;
+		}
+		command.describe_result = make_uniq<PostgresResult>(DescribePrepared(context, command.name));
+	}
+}
+
+bool PostgresConnection::PipelinePrepareAndDescribe(ClientContext &context, vector<PostgresDescribeCommand> &commands) {
 	lock_guard<mutex> guard(connection_lock);
 	PrepareForCommand(context);
 	PGconn *conn = GetConn();
@@ -790,43 +806,48 @@ bool PostgresConnection::PrepareAndDescribeUnnamed(ClientContext &context, const
 		return false;
 	}
 
-	if (PQsendPrepare(conn, "", sql.c_str(), 0, nullptr)) {
-		PQsendDescribePrepared(conn, "");
+	for (auto &command : commands) {
+		if (!PQsendPrepare(conn, command.name.c_str(), command.sql.c_str(), 0, nullptr) ||
+		    !PQsendDescribePrepared(conn, command.name.c_str())) {
+			break;
+		}
 	}
 
 	// end with a Sync even if a command could not be queued, so the results can be read up to it and the pipeline
 	// left. A missing result is reported as the error of the Parse or the Describe
 	bool sent = PQpipelineSync(conn);
-	// read up to the synchronization point: each command's results end with a NULL. If the Parse fails, the
-	// Describe reports PGRES_PIPELINE_ABORTED. When the query of the client context is interrupted, the cancel
+	// read up to the synchronization point: each command's results end with a NULL. If a Parse fails, the commands
+	// after it report PGRES_PIPELINE_ABORTED. When the query of the client context is interrupted, the cancel
 	// request is sent and the results are still read up to the synchronization point (the Parse can wait for a lock)
 	WaitState state(context);
 	bool synced = false;
-	idx_t command = 0;
-	bool command_has_result = false;
+	idx_t result_index = 0;
+	bool has_result = false;
 	while (sent && WaitForResult(state) && PQstatus(conn) == CONNECTION_OK) {
 		PGresult *res = PQgetResult(conn);
 		if (!res) {
-			if (!command_has_result) {
+			if (!has_result) {
 				// nothing left to read, do not wait for results that will not come
 				break;
 			}
-			command++;
-			command_has_result = false;
+			result_index++;
+			has_result = false;
 			continue;
 		}
+		auto result = make_uniq<PostgresResult>(res);
 		if (PQresultStatus(res) == PGRES_PIPELINE_SYNC) {
-			PQclear(res);
 			synced = true;
 			break;
 		}
-		command_has_result = true;
-		if (command == 0 && !prepare_result) {
-			prepare_result = res;
-		} else if (command == 1 && !describe_result) {
-			describe_result = res;
-		} else {
-			PQclear(res);
+		has_result = true;
+		if (result_index / 2 >= commands.size()) {
+			continue;
+		}
+		// the Parse and the Describe of each statement
+		auto &command = commands[result_index / 2];
+		auto &target = result_index % 2 == 0 ? command.prepare_result : command.describe_result;
+		if (!target) {
+			target = std::move(result);
 		}
 	}
 
@@ -834,12 +855,20 @@ bool PostgresConnection::PrepareAndDescribeUnnamed(ClientContext &context, const
 		// the results are incomplete and the connection is broken: report its error. A connection that is still in
 		// pipeline mode fails every further query, so it is never used as if nothing happened, and the pool
 		// resets it when it is returned
-		PQclear(prepare_result);
-		PQclear(describe_result);
-		prepare_result = nullptr;
-		describe_result = nullptr;
+		for (auto &command : commands) {
+			command.prepare_result.reset();
+			command.describe_result.reset();
+		}
 	}
 	if (state.cancelled) {
+		if (connection && PQpipelineStatus(connection) == PQ_PIPELINE_OFF) {
+			// a named statement that was prepared before the cancel request arrived is not closed by anyone else
+			for (auto &command : commands) {
+				if (!command.name.empty()) {
+					PostgresResult close_result(PQclosePrepared(connection, command.name.c_str()));
+				}
+			}
+		}
 		ThrowInterrupted(context);
 	}
 	return true;
