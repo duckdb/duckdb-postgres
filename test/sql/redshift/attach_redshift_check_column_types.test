@@ -1,0 +1,117 @@
+# name: test/sql/redshift/attach_redshift_check_column_types.test
+# description: A scan of a Redshift table and an INSERT fail when the type of a column was changed since the table was cached
+# group: [redshift]
+
+require postgres_scanner
+
+# libpq connection string of a Redshift cluster, for example:
+# REDSHIFT_TEST_DSN='host=localhost port=5439 dbname=dev user=awsuser sslmode=require' (password in PGPASSWORD)
+require-env REDSHIFT_TEST_DSN
+
+statement ok
+ATTACH '{REDSHIFT_TEST_DSN}' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS duckdb_check_types_test CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA duckdb_check_types_test')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE duckdb_check_types_test.tbl AS SELECT 1::INTEGER AS id, 7::BIGINT AS b, ''foo''::VARCHAR(10) AS v, ST_GeomFromText(''POINT(1 2)'') AS g, JSON_PARSE(''{"a":1}'') AS s, 1.25::NUMERIC(10,2) AS n')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE VIEW duckdb_check_types_test.late_view AS SELECT id, b FROM duckdb_check_types_test.tbl WITH NO SCHEMA BINDING')
+
+# the cache of "rs" does not know what is executed with "ext"
+statement ok
+ATTACH '{REDSHIFT_TEST_DSN}' AS rs (TYPE POSTGRES, SCHEMA 'duckdb_check_types_test')
+
+# the scans are not pushed down as a whole when they are joined with a DuckDB table
+statement ok
+CREATE TABLE local_row AS SELECT 1 AS one
+
+# GEOMETRY columns have another type OID in the description of a query than in the catalog
+query IIIIII
+SELECT id, b, v, g::VARCHAR, s, n FROM rs.duckdb_check_types_test.tbl, local_row
+----
+1	7	foo	POINT (1 2)	{"a":1}	1.25
+
+query II
+SELECT id, b FROM rs.duckdb_check_types_test.late_view, local_row
+----
+1	7
+
+# a longer VARCHAR is read in the same way
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl ALTER COLUMN v TYPE VARCHAR(20)', use_transaction = FALSE)
+
+query I
+SELECT v FROM rs.duckdb_check_types_test.tbl, local_row
+----
+foo
+
+# the bytes of the DOUBLE PRECISION values can be read as BIGINT ones
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl ADD COLUMN b DOUBLE PRECISION DEFAULT 1.5')
+
+statement ok
+SET pg_check_column_types = FALSE
+
+query I
+SELECT b FROM rs.duckdb_check_types_test.tbl, local_row
+----
+4609434218613702656
+
+statement ok
+RESET pg_check_column_types
+
+statement error
+SELECT id, b FROM rs.duckdb_check_types_test.tbl, local_row
+----
+The type of the column "b" of the Postgres table "duckdb_check_types_test"."tbl" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query II
+SELECT id, b FROM rs.duckdb_check_types_test.tbl, local_row
+----
+1	1.5
+
+# writes: the values were converted to the type in the catalog, 1.7 was stored as 2
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl ADD COLUMN b BIGINT DEFAULT 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT b FROM rs.duckdb_check_types_test.tbl LIMIT 1
+----
+7
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE duckdb_check_types_test.tbl ADD COLUMN b DOUBLE PRECISION DEFAULT 7')
+
+statement error
+INSERT INTO rs.duckdb_check_types_test.tbl (id, b) VALUES (2, 1.7)
+----
+it is not BIGINT any more
+
+statement ok
+INSERT INTO rs.duckdb_check_types_test.tbl (id, b) VALUES (2, 1.7)
+
+query I
+SELECT b FROM postgres_query('ext', 'SELECT b FROM duckdb_check_types_test.tbl WHERE id = 2')
+----
+1.7
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA duckdb_check_types_test CASCADE')

@@ -4,6 +4,7 @@
 #include "duckdb/main/config.hpp"
 
 #include "postgres_scanner.hpp"
+#include "postgres_column_check.hpp"
 #include "postgres_storage.hpp"
 #include "postgres_scanner_extension.hpp"
 #include "postgres_binary_copy.hpp"
@@ -56,9 +57,10 @@ public:
 		if (!error || !IsStaleCatalogError(*error)) {
 			return;
 		}
-		// Postgres does not know a table or a column that the statement has used: a table was changed there since
-		// it was cached. The tables that the statement has looked up are removed from the cache, so that the next
-		// statement loads them again. This must not fail: the statement reports its own error
+		// Postgres does not know a table or a column that the statement has used, or the type of a column is not the
+		// cached one: a table was changed there since it was cached. The tables that the statement has looked up are
+		// removed from the cache, so that the next statement loads them again. This must not fail: the statement
+		// reports its own error
 		try {
 			if (!context.transaction.HasActiveTransaction()) {
 				return;
@@ -79,6 +81,9 @@ public:
 private:
 	static bool IsStaleCatalogError(ErrorData &error) {
 		auto &extra_info = error.ExtraInfo();
+		if (extra_info.find(PostgresColumnCheck::COLUMN_TYPE_CHANGED) != extra_info.end()) {
+			return true;
+		}
 		auto entry = extra_info.find("sqlstate");
 		if (entry == extra_info.end()) {
 			return false;
@@ -241,6 +246,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("pg_enable_filter_pushdown", "Whether or not to use filter pushdown",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption(
+	    "pg_check_column_types",
+	    "Whether or not to check that the types of the columns that a query reads from or writes to Postgres tables "
+	    "were not changed since the tables were loaded into the catalog. The query fails when they were, instead of "
+	    "returning or storing wrong values. Scans that use the binary COPY protocol take one additional round trip for "
+	    "each connection, INSERT and UPDATE statements that are not pushed down take one",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("pg_null_byte_replacement",
 	                          "When writing NULL bytes to Postgres, replace them with the given character",
 	                          LogicalType::VARCHAR, Value(), SetPostgresNullByteReplacement);

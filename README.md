@@ -101,6 +101,14 @@ Known differences to executing the query in DuckDB:
 * Casts of string columns to dates, timestamps or booleans use the Postgres parsing rules, which accept some inputs that DuckDB rejects (and vice versa).
 * Unqualified tables are only pushed down when the Postgres database has no schema named `main` (or when it is attached with the `SCHEMA` option).
 
+### Checking Column Types
+
+The definitions of the Postgres tables are cached when they are first used. When the type of a column is changed in Postgres afterwards (even while a query is being planned), a query that reads or writes the column fails with an error instead of returning or storing wrong values, and the next query uses the new definition. A scan that uses the binary `COPY` protocol takes one additional round trip for each connection to check the types, an `INSERT` or `UPDATE` that is not pushed down takes one before it sends the values. No additional round trip is needed for the plain query modes and for queries that are pushed down. The check is enabled by default and can be disabled:
+
+```sql
+SET pg_check_column_types = false;
+```
+
 ### Connection Pooling
 
 By default, the extension opens a new connection whenever none are idle. Behind a transaction-mode pooler (e.g. PgBouncer `pool_mode=transaction`), this can exceed the pooler's own pool size under load and hang. If that applies to you, cap and wait instead:

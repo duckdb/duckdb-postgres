@@ -10,10 +10,12 @@
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include "postgres_oauth.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_column_check.hpp"
 #include "postgres_result.hpp"
 #include "postgres_binary_reader.hpp"
 #include "postgres_text_reader.hpp"
@@ -31,6 +33,8 @@ struct PostgresLocalState : public LocalTableFunctionState {
 	bool done = false;
 	bool exec = false;
 	bool no_connection = false;
+	//! The query of the scan, "sql" is the same query or a COPY of it
+	string query;
 	string sql;
 	vector<column_t> column_ids;
 	TableFilterSet *filters;
@@ -274,18 +278,11 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				                              "text protocol, use pg_query_mode = 'PLAIN_QUERY_TEXT'",
 				                              bind_data.table_name, bind_data.names[column_id]);
 			}
-			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-				col_names += "::VARCHAR";
+			auto read_cast = PostgresColumnCheck::GetReadCast(bind_data, column_id);
+			if (!read_cast.empty()) {
+				col_names += read_cast;
 				col_names_required = true;
-			} else if (bind_data.types[column_id].id() == LogicalTypeId::LIST) {
-				if (bind_data.postgres_types[column_id].info != PostgresTypeAnnotation::STANDARD) {
-					continue;
-				}
-				if (bind_data.postgres_types[column_id].children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-					col_names += "::VARCHAR[]";
-					col_names_required = true;
-				}
-			} else {
+			} else if (bind_data.types[column_id].id() != LogicalTypeId::LIST) {
 				if (ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
 					throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
 					                              "composite column \"%s\" (type %s)",
@@ -346,6 +343,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	if (!bind_data.limit_clause.empty()) {
 		query += bind_data.limit_clause;
 	}
+	lstate.query = query;
 	if (!(lstate.use_text_protocol || bind_data.query_mode == PostgresQueryMode::PLAIN_QUERY_BINARY)) {
 		query = StringUtil::Format("COPY (%s) TO STDOUT (FORMAT \"binary\");", query);
 	}
@@ -604,6 +602,16 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
                                    PostgresGlobalState &gstate, DataChunk &output) {
 	idx_t output_offset = 0;
 	if (!reader) {
+		bool copy = !use_text_protocol && bind_data.query_mode != PostgresQueryMode::PLAIN_QUERY_BINARY;
+		if (copy && bind_data.check_column_types) {
+			// the data has no types, the results of plain queries are checked when they are read. Every connection
+			// of the scan runs its own transaction and has to do this once
+			if (!bind_data.table_name.empty()) {
+				PostgresColumnCheck::DescribeTable(context, GetConnection(), bind_data, column_ids);
+			} else if (bind_data.bind_transaction != MetaTransaction::Get(context).global_transaction_id) {
+				PostgresColumnCheck::DescribeQuery(context, GetConnection(), bind_data, column_ids, query);
+			}
+		}
 		// the statement prepared in bind can only be reused on the connection it was prepared on
 		optional_ptr<PostgresPreparedStatement> prepared_statement;
 		if (global_connection && bind_data.prepared_statement &&
@@ -623,7 +631,12 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 			return;
 		}
 		if (!exec) {
-			reader->BeginCopy(context, sql);
+			try {
+				reader->BeginCopy(context, sql);
+			} catch (std::exception &ex) {
+				PostgresColumnCheck::ThrowTypeError(bind_data.table_name, ex);
+				throw;
+			}
 			exec = true;
 			HandleCatalogCache(context, bind_data);
 		}
