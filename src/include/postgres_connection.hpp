@@ -33,6 +33,18 @@ struct IndexInfo;
 //! that runs on the server is then cancelled with a cancel request, the rest of its results is discarded (so the
 //! connection can be used again) and an InterruptException is thrown. If the server does not confirm the
 //! cancellation in time, the connection is closed.
+//! A statement that is parsed and described, see PostgresConnection::PrepareAndDescribe
+struct PostgresDescribeCommand {
+	PostgresDescribeCommand(string name_p, string sql_p) : name(std::move(name_p)), sql(std::move(sql_p)) {
+	}
+
+	//! Empty for the unnamed statement
+	string name;
+	string sql;
+	unique_ptr<PostgresResult> prepare_result;
+	unique_ptr<PostgresResult> describe_result;
+};
+
 class PostgresConnection {
 public:
 	explicit PostgresConnection(PGconn *connection = nullptr);
@@ -79,12 +91,11 @@ public:
 	PGresult *Prepare(ClientContext &context, const string &stmt_name, const string &sql);
 	//! Describes a prepared statement, returns the result of the Describe (NULL if it could not be sent)
 	PGresult *DescribePrepared(ClientContext &context, const string &stmt_name);
-	//! Parses and describes the query as the unnamed statement behind a single Sync, in libpq pipeline mode: one
-	//! round trip, where Prepare and DescribePrepared take one each. Returns false, having sent nothing, if the
-	//! connection cannot enter pipeline mode. Otherwise the results of the Parse and the Describe are returned
-	//! (either can be NULL or an error) and the connection has left pipeline mode.
-	bool PrepareAndDescribeUnnamed(ClientContext &context, const string &sql, PGresult *&prepare_result,
-	                               PGresult *&describe_result);
+	//! Parses and describes the statements. They are sent behind a single Sync, in libpq pipeline mode: one round
+	//! trip, where Prepare and DescribePrepared take one each for every statement. When the connection cannot enter
+	//! pipeline mode they are sent one by one. The results are stored in the commands (NULL or an error when a
+	//! statement has failed, the ones after it are not executed), the connection has left pipeline mode.
+	void PrepareAndDescribe(ClientContext &context, vector<PostgresDescribeCommand> &commands);
 
 	//! Reads and discards the results of the command that was not read to the end on this connection (if any),
 	//! without cancelling it. Must be called before calling libpq functions that run a command on the result of
@@ -172,6 +183,8 @@ private:
 	//! Brings the connection to the state where it can run a command: discards the results that were not read
 	//! from it (the command is cancelled only if the query of the client context is interrupted)
 	void PrepareForCommand(optional_ptr<ClientContext> context);
+	//! Returns false, having sent nothing, if the connection cannot enter pipeline mode
+	bool PipelinePrepareAndDescribe(ClientContext &context, vector<PostgresDescribeCommand> &commands);
 	//! Whether a command was sent to the server and its results were not read to the end
 	bool HasActiveCommand();
 	//! Checks the wait: sends the cancel request (once) when the query of the client context of the state is

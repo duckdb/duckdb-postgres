@@ -63,6 +63,9 @@ protected:
 	unique_ptr<PostgresResult> result;
 	//! Next row to read in the current chunk
 	idx_t row_offset = 0;
+	//! The types of the columns have to be compared with the ones of the scan before the first row is read
+	bool check_types = false;
+	bool text_format = false;
 };
 
 } // namespace duckdb

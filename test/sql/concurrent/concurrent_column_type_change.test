@@ -1,0 +1,123 @@
+# name: test/sql/concurrent/concurrent_column_type_change.test
+# description: The type of a column is changed between the load of the table and its scan: the scan waits for the lock of the ALTER TABLE and fails instead of returning wrong values (issue #594)
+# group: [concurrent]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE local_row AS SELECT 1 AS one
+
+# the check of the cached table before it is bound does not see the change that is not committed yet
+foreach staleness_query TRUE FALSE
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = {staleness_query}
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS concurrent_type_change')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE concurrent_type_change AS SELECT 1 AS id, 1::BIGINT AS b')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the scan has the cached definition of the table when the change is made
+query II
+SELECT id, b FROM s.concurrent_type_change, local_row
+----
+1	1
+
+concurrentloop i 0 2
+
+# change the table, and commit when the scan waits for the lock of the table (or after 30 seconds). ADD COLUMN with
+# a constant default does not rewrite the table, so the scan can see its rows
+onlyif i=0
+statement ok
+BEGIN
+
+onlyif i=0
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE concurrent_type_change DROP COLUMN b, ADD COLUMN b DOUBLE PRECISION DEFAULT 1.5')
+
+onlyif i=0
+statement ok
+CALL postgres_execute('ext', 'DO $$ BEGIN FOR i IN 1..3000 LOOP EXIT WHEN EXISTS (SELECT FROM pg_locks WHERE NOT granted AND relation = ''concurrent_type_change''::regclass); PERFORM pg_sleep(0.01); END LOOP; END $$', prepare = FALSE)
+
+onlyif i=0
+statement ok
+COMMIT
+
+# scan the table when it is locked by the ALTER TABLE
+onlyif i=1
+statement ok
+CALL postgres_execute('ext', 'DO $$ BEGIN FOR i IN 1..3000 LOOP EXIT WHEN EXISTS (SELECT FROM pg_locks WHERE granted AND mode = ''AccessExclusiveLock'' AND relation = ''concurrent_type_change''::regclass); PERFORM pg_sleep(0.01); END LOOP; END $$', prepare = FALSE)
+
+onlyif i=1
+statement error
+SELECT id, b FROM s.concurrent_type_change, local_row
+----
+it is not BIGINT
+
+endloop
+
+query II
+SELECT id, b FROM s.concurrent_type_change, local_row
+----
+1	1.5
+
+endloop
+
+# parallel scans: every connection checks the types
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS concurrent_type_change')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE concurrent_type_change AS SELECT i AS id, i::BIGINT AS b FROM generate_series(1, 100000) i')
+
+statement ok
+CALL postgres_execute('ext', 'ANALYZE concurrent_type_change')
+
+statement ok
+SET pg_pages_per_task = 10
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ro (TYPE POSTGRES, READ_ONLY)
+
+query II
+SELECT count(*), sum(b + one) FROM ro.concurrent_type_change, local_row
+----
+100000	5000150000
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE concurrent_type_change ALTER COLUMN b TYPE DOUBLE PRECISION')
+
+statement error
+SELECT count(*), sum(b + one) FROM ro.concurrent_type_change, local_row
+----
+it is not BIGINT
+
+query II
+SELECT count(*), sum(b + one) FROM ro.concurrent_type_change, local_row
+----
+100000	5000150000.0
+
+statement ok
+RESET pg_pages_per_task
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE concurrent_type_change')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

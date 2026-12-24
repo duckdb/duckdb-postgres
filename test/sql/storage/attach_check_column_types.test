@@ -1,0 +1,692 @@
+# name: test/sql/storage/attach_check_column_types.test
+# description: A scan of a table fails when the type of a column was changed in Postgres since the table was cached (issue #594)
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the settings are not known before the extension is loaded: DuckDB does not autoload it for them, but it does on ATTACH
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+# the tables are not checked before they are bound
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+query I
+SELECT current_setting('pg_check_column_types')
+----
+true
+
+# the scans are not pushed down as a whole when they are joined with a DuckDB table
+statement ok
+CREATE TABLE local_row AS SELECT 1 AS one
+
+foreach query_mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS check_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE check_types (id INTEGER, b BIGINT, v VARCHAR(10), n NUMERIC(10,2), a INTEGER[])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO check_types VALUES (1, 2, ''foo'', 1.25, ''{1,2}'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIIII
+SELECT id, b, v, n, a FROM s.check_types, local_row
+----
+1	2	foo	1.25	[1, 2]
+
+# the same width: the bytes of the DOUBLE PRECISION values can be read as BIGINT ones
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+# the changed column is not read
+query II
+SELECT id, v FROM s.check_types, local_row
+----
+1	foo
+
+statement error
+SELECT id, b FROM s.check_types, local_row
+----
+The type of the column "b" of the Postgres table "public"."check_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+# the table was removed from the cache
+query II
+SELECT id, b FROM s.check_types, local_row
+----
+1	1.5
+
+# another width
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN id TYPE BIGINT')
+
+statement error
+SELECT id FROM s.check_types, local_row
+----
+it is not INTEGER
+
+query I
+SELECT id FROM s.check_types, local_row
+----
+1
+
+# a filter on the changed column: a COPY fails before it is run, a plain query fails in Postgres
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN id TYPE UUID USING ''00000000-0000-0000-0000-000000000001''')
+
+statement error
+SELECT id FROM s.check_types, local_row WHERE id = 1
+----
+<REGEX>:.*(it is not BIGINT|operator does not exist: uuid = ).*
+
+query I
+SELECT id FROM s.check_types, local_row
+----
+00000000-0000-0000-0000-000000000001
+
+# the type modifier: DECIMAL(10,2) cannot store the new values
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN n TYPE NUMERIC(12,4)')
+
+statement error
+SELECT n FROM s.check_types, local_row
+----
+it is not DECIMAL(10,2)
+
+query I
+SELECT n FROM s.check_types, local_row
+----
+1.2500
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN n TYPE NUMERIC')
+
+statement error
+SELECT n FROM s.check_types, local_row
+----
+it is not DECIMAL(12,4)
+
+query I
+SELECT n FROM s.check_types, local_row
+----
+1.25
+
+# the type of the elements of an array
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN a TYPE REAL[]')
+
+statement error
+SELECT a FROM s.check_types, local_row
+----
+it is not INTEGER[]
+
+query I
+SELECT a FROM s.check_types, local_row
+----
+[1.0, 2.0]
+
+# types that are read in the same way are not an error
+foreach text_type VARCHAR(20) VARCHAR TEXT
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE {text_type}')
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+foo
+
+endloop
+
+endloop
+
+# JSONB has another binary format than TEXT
+foreach query_mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE TEXT')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT length(v) > 0 FROM s.check_types, local_row
+----
+true
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE JSONB USING ''{"a": 1}''')
+
+statement error
+SELECT v FROM s.check_types, local_row
+----
+it is not VARCHAR
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+{"a": 1}
+
+endloop
+
+# the text protocol: the text of any value can be read as VARCHAR
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE TEXT')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+{"a": 1}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE JSONB USING ''{"a": 2}''')
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+{"a": 2}
+
+# queries that are pushed down as a whole, and prepared statements
+foreach query_mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+# the column is returned, or only used to compute the result
+# (the names have the schema: DuckDB 2.0 does not push down "s.tbl" when Postgres has a schema "main")
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS pushdown_types; DROP TABLE IF EXISTS pushdown_other; DROP TABLE IF EXISTS pushdown_ctas', prepare = FALSE)
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE pushdown_types AS SELECT 1 AS id, 7::BIGINT AS b, ''10.0.0.1''::INET AS i, 5::NUMERIC AS n', prepare = FALSE)
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE pushdown_other AS SELECT 1 AS id', prepare = FALSE)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT id, b FROM s.public.pushdown_types ORDER BY id
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+SELECT id, b FROM s.public.pushdown_types ORDER BY id
+----
+The type of the column "b" of the Postgres table "public"."pushdown_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query II
+SELECT id, b FROM s.public.pushdown_types ORDER BY id
+----
+1	1.5
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT sum(b) FROM s.public.pushdown_types
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+SELECT sum(b) FROM s.public.pushdown_types
+----
+The type of the column "b" of the Postgres table "public"."pushdown_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query I
+SELECT sum(b) FROM s.public.pushdown_types
+----
+1.5
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT id FROM s.public.pushdown_types ORDER BY b
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+SELECT id FROM s.public.pushdown_types ORDER BY b
+----
+The type of the column "b" of the Postgres table "public"."pushdown_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query I
+SELECT id FROM s.public.pushdown_types ORDER BY b
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT count(*) FROM s.public.pushdown_other o WHERE EXISTS (SELECT 1 FROM s.public.pushdown_types t WHERE t.id = o.id AND t.b > 1)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+SELECT count(*) FROM s.public.pushdown_other o WHERE EXISTS (SELECT 1 FROM s.public.pushdown_types t WHERE t.id = o.id AND t.b > 1)
+----
+The type of the column "b" of the Postgres table "public"."pushdown_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query I
+SELECT count(*) FROM s.public.pushdown_other o WHERE EXISTS (SELECT 1 FROM s.public.pushdown_types t WHERE t.id = o.id AND t.b > 1)
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+WITH c AS (SELECT id, b + 1 AS x FROM s.public.pushdown_types) SELECT max(x) FROM c
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+WITH c AS (SELECT id, b + 1 AS x FROM s.public.pushdown_types) SELECT max(x) FROM c
+----
+The type of the column "b" of the Postgres table "public"."pushdown_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query I
+WITH c AS (SELECT id, b + 1 AS x FROM s.public.pushdown_types) SELECT max(x) FROM c
+----
+2.5
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT max(o.id + t.b) FROM s.public.pushdown_other o JOIN s.public.pushdown_types t ON o.id = t.id
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+SELECT max(o.id + t.b) FROM s.public.pushdown_other o JOIN s.public.pushdown_types t ON o.id = t.id
+----
+The type of the column "b" of the Postgres table "public"."pushdown_types" was changed since the table was loaded into the catalog, it is not BIGINT
+
+query I
+SELECT max(o.id + t.b) FROM s.public.pushdown_other o JOIN s.public.pushdown_types t ON o.id = t.id
+----
+2.5
+
+# the result of the query is stored in Postgres
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT max(b) FROM s.public.pushdown_types
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+CREATE TABLE s.public.pushdown_ctas AS SELECT b * 1 AS x FROM s.public.pushdown_types
+----
+it is not BIGINT
+
+statement ok
+CREATE TABLE s.public.pushdown_ctas AS SELECT b * 1 AS x FROM s.public.pushdown_types
+
+query I
+SELECT max(x) FROM s.public.pushdown_ctas
+----
+1.5
+
+# in a transaction: the types are found in the next one
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT max(b) FROM s.public.pushdown_types
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement ok
+BEGIN
+
+statement error
+SELECT max(b) FROM s.public.pushdown_types
+----
+it is not BIGINT
+
+statement ok
+ROLLBACK
+
+query I
+SELECT max(b) FROM s.public.pushdown_types
+----
+1.5
+
+# the changed column is not used
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT max(b) FROM s.public.pushdown_types
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+query II
+SELECT max(id), count(*) FROM s.public.pushdown_types
+----
+1	1
+
+# disabled
+statement ok
+SET pg_check_column_types = FALSE
+
+query I
+SELECT max(b) FROM s.public.pushdown_types
+----
+2
+
+statement ok
+RESET pg_check_column_types
+
+# a column that is cast to VARCHAR when it is read
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN i TYPE INTEGER USING 5')
+
+query II
+SELECT id, i FROM s.public.pushdown_types ORDER BY i
+----
+1	5
+
+query II
+SELECT id, i FROM s.public.pushdown_types, local_row
+----
+1	5
+
+query I
+SELECT max(n) FROM s.public.pushdown_types
+----
+5.0
+
+# a prepared postgres_query is executed after the transaction that has described it
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE BIGINT USING 7')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+PREPARE stale_query AS SELECT id, b FROM postgres_query('s', 'SELECT * FROM pushdown_types')
+
+query II
+EXECUTE stale_query
+----
+1	7
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE pushdown_types ALTER COLUMN b TYPE DOUBLE PRECISION USING 1.5')
+
+statement error
+EXECUTE stale_query
+----
+The type of the column "b" of the Postgres query was changed since the query was prepared, it is not BIGINT
+
+statement ok
+DEALLOCATE stale_query
+
+query II
+SELECT id, b FROM postgres_query('s', 'SELECT * FROM pushdown_types')
+----
+1	1.5
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE pushdown_types; DROP TABLE pushdown_other; DROP TABLE pushdown_ctas', prepare = FALSE)
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+# a table with columns of other types, that DuckDB only knows by name or reads as VARCHAR
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS check_types; DROP VIEW IF EXISTS check_types_view; DROP TABLE IF EXISTS check_types_custom; DROP TYPE IF EXISTS check_types_enum; DROP TYPE IF EXISTS check_types_enum2; DROP TYPE IF EXISTS check_types_composite; DROP DOMAIN IF EXISTS check_types_domain', prepare = FALSE)
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE check_types_enum AS ENUM (''x'', ''y'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE check_types_enum2 AS ENUM (''y'', ''x'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE check_types_composite AS (i INTEGER, t TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN check_types_domain AS INTEGER CHECK (VALUE > 0)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE check_types_custom (e check_types_enum, ea check_types_enum[], c check_types_composite, d check_types_domain, i INET, p POINT, l LINE, ch CHAR(5), m INTEGER[][], nm NAME, o OID)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO check_types_custom VALUES (''x'', ''{x,y}'', ROW(1, ''one''), 5, ''10.0.0.1'', ''(1,2)'', ''{1,2,3}'', ''ab'', ''{{1,2},{3,4}}'', ''nm'', 42)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE VIEW check_types_view AS SELECT e, d, ch FROM check_types_custom')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIIIIIIIIII
+SELECT * EXCLUDE (one) FROM s.check_types_custom, local_row
+----
+x	[x, y]	{'i': 1, 't': one}	5	10.0.0.1/32	{'x': 1.0, 'y': 2.0}	[1.0, 2.0, 3.0]	ab	[[1, 2], [3, 4]]	nm	42
+
+query III
+SELECT * EXCLUDE (one) FROM s.check_types_view, local_row
+----
+x	5	ab
+
+statement ok
+CALL postgres_execute('ext', 'DROP VIEW check_types_view')
+
+# columns that are read with a cast to VARCHAR: every type can be read
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types_custom ALTER COLUMN i TYPE CIDR')
+
+query I
+SELECT i FROM s.check_types_custom, local_row
+----
+10.0.0.1/32
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types_custom ALTER COLUMN e TYPE check_types_enum2 USING e::TEXT::check_types_enum2')
+
+statement error
+SELECT e FROM s.check_types_custom, local_row
+----
+it is not ENUM('x', 'y')
+
+query I
+SELECT e FROM s.check_types_custom, local_row
+----
+x
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE check_types_custom; DROP TYPE check_types_enum; DROP TYPE check_types_enum2; DROP TYPE check_types_composite; DROP DOMAIN check_types_domain', prepare = FALSE)
+
+# a table that was created by DuckDB, the OIDs of its types are not known
+statement ok
+DROP TYPE IF EXISTS s.check_types_mood
+
+statement ok
+CREATE TYPE s.check_types_mood AS ENUM ('ok', 'sad')
+
+statement ok
+CREATE TABLE s.check_types_created (i INTEGER, t TINYINT, u UBIGINT, h HUGEINT, v VARCHAR, d DECIMAL(18,3), l INTEGER[][], dl DECIMAL(5,1)[], ts TIMESTAMP_MS, b BLOB, m s.check_types_mood)
+
+statement ok
+INSERT INTO s.check_types_created VALUES (1, 2, 3, 4, 'v', 1.125, [[1], [2]], [1.5], TIMESTAMP '2020-01-01', 'b'::BLOB, 'sad')
+
+query IIIIIIIIIII
+SELECT * EXCLUDE (one) FROM s.check_types_created, local_row
+----
+1	2	3	4.0	v	1.125	[[1], [2]]	[1.5]	2020-01-01 00:00:00	b	sad
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types_created ALTER COLUMN i TYPE REAL')
+
+statement error
+SELECT i FROM s.check_types_created, local_row
+----
+it is not INTEGER
+
+query I
+SELECT i FROM s.check_types_created, local_row
+----
+1.0
+
+statement ok
+DROP TABLE s.check_types_created
+
+statement ok
+DROP TYPE s.check_types_mood
+
+# UPDATE and DELETE scan the row ids together with the columns
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE check_types AS SELECT 1::BIGINT AS id, 10::BIGINT AS v')
+
+query II
+SELECT id, v FROM s.check_types, local_row
+----
+1	10
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE DOUBLE PRECISION')
+
+statement error
+UPDATE s.check_types SET id = v + one FROM local_row
+----
+it is not BIGINT
+
+query II
+SELECT id, v FROM s.check_types, local_row
+----
+1	10.0
+
+# a prepared statement of DuckDB
+statement ok
+PREPARE q AS SELECT v FROM s.check_types, local_row
+
+query I
+EXECUTE q
+----
+10.0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE BIGINT')
+
+statement error
+EXECUTE q
+----
+it is not DOUBLE
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+10
+
+# without the check
+statement ok
+SET pg_check_column_types = FALSE
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE check_types ALTER COLUMN v TYPE DOUBLE PRECISION USING 1.5')
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+4609434218613702656
+
+statement ok
+RESET pg_check_column_types
+
+statement error
+SELECT v FROM s.check_types, local_row
+----
+it is not BIGINT
+
+query I
+SELECT v FROM s.check_types, local_row
+----
+1.5
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE check_types')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+RESET pg_enable_remote_pushdown

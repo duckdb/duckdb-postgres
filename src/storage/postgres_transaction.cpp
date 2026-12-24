@@ -1,4 +1,5 @@
 #include "storage/postgres_transaction.hpp"
+#include "postgres_column_check.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -285,6 +286,26 @@ idx_t PostgresTransaction::InvalidateStatementLookups(ClientContext &context) {
 		}
 	}
 	return invalidated;
+}
+
+void PostgresTransaction::SetColumnCheck(const string &sql, unique_ptr<PostgresColumnCheck> check) {
+	lock_guard<mutex> l(column_checks_lock);
+	if (!check || check->Empty()) {
+		column_checks.erase(sql);
+		return;
+	}
+	column_checks[sql] = std::move(check);
+}
+
+unique_ptr<PostgresColumnCheck> PostgresTransaction::TakeColumnCheck(const string &sql) {
+	lock_guard<mutex> l(column_checks_lock);
+	auto entry = column_checks.find(sql);
+	if (entry == column_checks.end()) {
+		return nullptr;
+	}
+	auto check = std::move(entry->second);
+	column_checks.erase(entry);
+	return check;
 }
 
 string PostgresTransaction::GetTemporarySchema(ClientContext &context) {
