@@ -141,6 +141,8 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	//! Whether the scans of the tables check that the types of the columns are still the ones in the catalog
+	bool CheckColumnTypes(ClientContext &context) const;
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 
 	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with

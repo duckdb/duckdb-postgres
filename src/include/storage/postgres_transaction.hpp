@@ -18,6 +18,7 @@
 namespace duckdb {
 class PostgresCatalog;
 class PostgresCatalogSet;
+class PostgresColumnCheck;
 class PostgresSchemaEntry;
 class PostgresTableEntry;
 
@@ -76,6 +77,12 @@ public:
 	//! that an entry that is not the same in Postgres any more can cause. Returns the number of removed entries
 	idx_t InvalidateStatementLookups();
 
+	//! Passes the check of the columns of a query that is pushed down to the bind of its postgres_query: they are
+	//! described in the same round trip as the query
+	void SetColumnCheck(const string &sql, unique_ptr<PostgresColumnCheck> check);
+	//! Returns NULL when there is nothing to check
+	unique_ptr<PostgresColumnCheck> TakeColumnCheck(const string &sql);
+
 	//! Locks the connection of the transaction for a use that spans more than one request - e.g. a COPY, which
 	//! another scan of the same statement must not interleave with
 	unique_lock<mutex> LockConnection() {
@@ -109,6 +116,8 @@ private:
 	//! The entries that the statement with the query number statement_lookups_query has looked up
 	vector<pair<reference<PostgresCatalogSet>, string>> statement_lookups;
 	idx_t statement_lookups_query = 0;
+	mutex column_checks_lock;
+	unordered_map<string, unique_ptr<PostgresColumnCheck>> column_checks;
 
 private:
 	//! Retrieves the connection **without** starting a transaction if none is active

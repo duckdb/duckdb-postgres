@@ -85,6 +85,14 @@ struct PostgresType {
 	vector<PostgresType> children;
 };
 
+//! The type of a table column within Postgres (pg_attribute), as it was when the table was loaded into the catalog
+struct PostgresColumnType {
+	//! 0 if not known: the table was created by DuckDB, or loaded from the information_schema, or it is a Redshift
+	//! late-binding view
+	idx_t oid = 0;
+	int64_t type_modifier = -1;
+};
+
 //! The virtual column "tableoid" of an attached table that has partitions or inheritance children: the OID of the
 //! table that stores the row, read as a BIGINT. It is the second part of the row id of such a table: a ctid is the
 //! position of a row in one table, while these tables return the rows of several tables
@@ -122,6 +130,11 @@ public:
 	                                     optional_ptr<PostgresSchemaEntry> schema,
 	                                     const PostgresTypeConfig &type_config, const PostgresTypeData &input,
 	                                     PostgresType &postgres_type);
+	//! Whether the values of a column that Postgres describes as "described" are read correctly by a scan that was
+	//! bound with the other arguments: the type of the column when the table was loaded, and what it was mapped to
+	static bool ColumnTypeMatches(PostgresInstanceType instance_type, const PostgresTypeConfig &type_config,
+	                              const PostgresColumnType &described, const PostgresColumnType &expected,
+	                              const LogicalType &expected_type, const PostgresType &expected_postgres_type);
 	static string TypeToString(const LogicalType &input);
 	static string PostgresOidToName(uint32_t oid);
 	//! Maps the OIDs of the Redshift-specific types to the type names, returns an empty string for other OIDs
