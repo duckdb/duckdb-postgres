@@ -108,6 +108,10 @@ bool NeedsQuotes(const string &to_quote, idx_t size) {
 		// Always quote the empty string
 		return true;
 	}
+	if (size == 4 && StringUtil::CIEquals(to_quote, "null")) {
+		// Without quotes this is a NULL value in an array
+		return true;
+	}
 	if (isspace(to_quote[0])) {
 		// The string starts with whitespace, we need to preserve it
 		return true;

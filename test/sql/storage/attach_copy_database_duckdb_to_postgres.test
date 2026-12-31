@@ -1,0 +1,637 @@
+# name: test/sql/storage/attach_copy_database_duckdb_to_postgres.test
+# description: COPY FROM DATABASE from DuckDB to Postgres with all kinds of DuckDB objects
+# group: [storage]
+
+require postgres_scanner
+
+require json
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS setup (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_d2p WITH (FORCE)', use_transaction=false)
+
+statement ok
+CALL postgres_execute('setup', 'CREATE DATABASE duckdb_copy_d2p', use_transaction=false)
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+USE d
+
+statement ok
+CREATE SCHEMA other
+
+statement ok
+CREATE TABLE other.other_t (i INTEGER)
+
+statement ok
+INSERT INTO other.other_t VALUES (1)
+
+statement ok
+CREATE VIEW other.other_v AS SELECT * FROM d.other.other_t
+
+statement ok
+CREATE INDEX other_idx ON other.other_t (i)
+
+statement ok
+CREATE SCHEMA empty_schema
+
+# Postgres does not allow this name
+statement ok
+CREATE SCHEMA pg_reserved
+
+statement ok
+CREATE TABLE pg_reserved.reserved_t (i INTEGER)
+
+# types
+statement ok
+CREATE TYPE mood AS ENUM ('happy', 'it''s sad')
+
+statement ok
+CREATE TYPE other.mood AS ENUM ('other')
+
+statement ok
+CREATE TYPE pair AS STRUCT(x INTEGER, "Y y" DECIMAL(38, 1))
+
+statement ok
+CREATE TYPE nested AS STRUCT(p STRUCT(x INTEGER, "Y y" DECIMAL(38, 1)), m ENUM('happy', 'it''s sad'), l INTEGER[])
+
+statement ok
+CREATE TYPE int_alias AS INTEGER
+
+# sequences: with and without a current value
+statement ok
+CREATE SEQUENCE seq START 10 INCREMENT BY 5 MAXVALUE 100 CYCLE
+
+statement ok
+SELECT nextval('seq') FROM range(2)
+
+statement ok
+CREATE SEQUENCE down_seq START -1 INCREMENT BY -1 MINVALUE -100 MAXVALUE -1
+
+statement ok
+CREATE SEQUENCE other.exhausted_seq MAXVALUE 2
+
+statement ok
+SELECT nextval('other.exhausted_seq') FROM range(2)
+
+# objects that Postgres cannot have
+statement ok
+CREATE MACRO add_one(a) AS a + 1
+
+statement ok
+CREATE MACRO table_macro(a) AS TABLE SELECT a AS a
+
+# tables: types
+statement ok
+CREATE TABLE types_t (
+	bl BOOLEAN, i8 TINYINT, i16 SMALLINT, i32 INTEGER, i64 BIGINT, i128 HUGEINT, u8 UTINYINT, u16 USMALLINT, u32 UINTEGER,
+	u64 UBIGINT, u128 UHUGEINT, f FLOAT, d DOUBLE, n DECIMAL(10, 2), n38 DECIMAL(38, 35), big BIGNUM,
+	t VARCHAR, j JSON, b BLOB, dt DATE, tm TIME, tm_ns TIME_NS, tm_tz TIMETZ, ts TIMESTAMP, ts_s TIMESTAMP_S, ts_ms TIMESTAMP_MS,
+	ts_ns TIMESTAMP_NS, ts_tz TIMESTAMPTZ, iv INTERVAL, u UUID, bits BIT, ia int_alias)
+
+statement ok
+INSERT INTO types_t VALUES (
+	true, -128, -32768, 2, 9223372036854775807, -170141183460469231731687303715884105727, 255, 65535, 4294967295, 18446744073709551615, 340282366920938463463374607431768211455,
+	1.5, 2.5, 3.25, 1.00000000000000000000000000000000001, 1234567890123456789012345678901234567890123456789::BIGNUM, 'te\xt''"🦆', '{"a": [1, "x"]}', '\x00\xFF''',
+	'2020-01-02', '03:04:05.123456', '03:04:05.123456789', '03:04:05+02', '2020-01-02 03:04:05.123456', '2020-01-02 03:04:05', '2020-01-02 03:04:05.123',
+	'2020-01-02 03:04:05.123456789', '2020-01-02 03:04:05+00', INTERVAL '1 month 2 days 3 seconds', '00000000-0000-0000-0000-000000000001', '101', 7)
+
+statement ok
+INSERT INTO types_t (i32) VALUES (NULL)
+
+statement ok
+CREATE TABLE nested_t (
+	id INTEGER, m mood, om other.mood, um ENUM('unknown'), l INTEGER[], ll INTEGER[][], a INTEGER[2], hl HUGEINT[], tl VARCHAR[], ml mood[],
+	p pair, n nested, pl pair[], us STRUCT(z INTEGER), mp MAP(INTEGER, VARCHAR), un UNION(i INTEGER, t VARCHAR))
+
+statement ok
+INSERT INTO nested_t VALUES (
+	1, 'it''s sad', 'other', 'unknown', [1, NULL, 2], [[1, 2], [3, 4]], [5, 6], [170141183460469231731687303715884105727], ['a,b', '{"', NULL, 'NULL'], ['happy'],
+	{'x': 1, 'Y y': 1234567890123456789012345678901234567.8}, {'p': {'x': 2, 'Y y': 2.5}, 'm': 'happy', 'l': [7]}, [{'x': 3, 'Y y': NULL}], {'z': 5}, MAP {6: 'v'}, 8)
+
+statement ok
+INSERT INTO nested_t (id, l) VALUES (2, [])
+
+# tables: defaults, the bad_* ones cannot be used in Postgres
+statement ok
+CREATE TABLE defaults_t (
+	id INTEGER, i INTEGER DEFAULT 5, bl BOOLEAN DEFAULT true, e INTEGER DEFAULT (1 + 2), t VARCHAR DEFAULT 'it''s \ b',
+	b BLOB DEFAULT '\x00\xFF'::BLOB, r DOUBLE DEFAULT 'nan', dt DATE DEFAULT DATE '2020-01-02', l INTEGER[] DEFAULT [1, 2],
+	n INTEGER DEFAULT NULL, m mood DEFAULT 'it''s sad', p pair DEFAULT {'x': 1, 'Y y': 2.5}, ts TIMESTAMPTZ DEFAULT now(), ts2 TIMESTAMP DEFAULT TIMESTAMP '2020-01-02 03:04:05',
+	today DATE DEFAULT current_date, u UUID DEFAULT uuid(), s INTEGER DEFAULT nextval('seq'), bad_random DOUBLE DEFAULT random())
+
+statement ok
+INSERT INTO defaults_t (id) VALUES (1)
+
+statement ok
+INSERT INTO defaults_t (id, i, t, s) VALUES (3, NULL, NULL, NULL)
+
+# tables: constraints
+statement ok
+CREATE TABLE parent_t (a INTEGER, b INTEGER, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO parent_t VALUES (1, 2), (2, 3)
+
+statement ok
+CREATE TABLE constraints_t (
+	id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER UNIQUE, n DECIMAL(10, 2), dt DATE, t VARCHAR,
+	nc VARCHAR COLLATE NOCASE,
+	FOREIGN KEY (a, b) REFERENCES parent_t (a, b),
+	UNIQUE (a, t),
+	CHECK (a > 0 AND b BETWEEN 0 AND 10),
+	CHECK (t IN ('x', 'X') OR t IS NULL),
+	CHECK (length(t) < 5 AND t < 'z' AND t LIKE '%x\%' OR NOT (t = '')),
+	CHECK (n > 9),
+	CHECK (dt < DATE '2030-01-01'),
+	CHECK (a / 2 > 0.4),
+	CHECK (regexp_matches(t, 'x')))
+
+statement ok
+INSERT INTO constraints_t VALUES (0, 1, 2, 10, '2020-01-02', 'x', 'X')
+
+statement ok
+CREATE TABLE self_t (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES self_t (id))
+
+statement ok
+INSERT INTO self_t SELECT i, NULL FROM range(3000) t(i)
+
+statement ok
+INSERT INTO self_t SELECT i + 3000, i FROM range(3000) t(i)
+
+# generated columns
+statement ok
+CREATE TABLE generated_t (a INTEGER, g DOUBLE GENERATED ALWAYS AS (a / 2), z INTEGER)
+
+statement ok
+INSERT INTO generated_t VALUES (1, 10)
+
+# names that have to be escaped, and names with upper case letters
+statement ok
+CREATE TABLE "quoted ""t\" ("a ""b" INTEGER PRIMARY KEY, "select" INTEGER, Upper INTEGER)
+
+statement ok
+INSERT INTO "quoted ""t\" VALUES (1, 2, 3)
+
+statement ok
+CREATE TABLE this_name_of_a_table_is_longer_than_the_63_characters_that_postgres_allows (i INTEGER)
+
+# views: a_view depends on a view that comes later, the bad_* ones cannot be used in Postgres
+statement ok
+CREATE VIEW z_view AS SELECT i32 + 1 AS x, t FROM types_t WHERE t LIKE 'te%'
+
+statement ok
+CREATE VIEW a_view (y) AS SELECT x FROM d.main.z_view
+
+statement ok
+CREATE VIEW other_schema_view AS SELECT o.i, (SELECT count(*) FROM parent_t) AS c FROM other.other_t o
+
+statement ok
+CREATE VIEW cte_view AS WITH c AS (SELECT a, b FROM d.main.parent_t) SELECT c.a, sum(c.b) AS s FROM c GROUP BY c.a ORDER BY c.a LIMIT 5
+
+statement ok
+CREATE VIEW division_view AS SELECT a / 2 AS half, round(a / 3, 1) AS r FROM parent_t
+
+statement ok
+CREATE VIEW upper_view AS SELECT main."quoted ""t\".upper AS "Up" FROM "quoted ""t\"
+
+statement ok
+CREATE VIEW nulls_view AS SELECT i32 FROM types_t ORDER BY i32 LIMIT 1
+
+statement ok
+CREATE VIEW text_view AS SELECT a, chr(a + 64) AS c FROM parent_t ORDER BY a
+
+# written with the SQL of DuckDB
+statement ok
+CREATE VIEW fallback_view AS SELECT i, i / 2 AS h, (i::VARCHAR || '.123456789')::FLOAT AS f, i::HUGEINT AS hi, 'x'::BLOB AS b, i::UTINYINT AS u FROM generate_series(1, 2) g(i)
+
+statement ok
+CREATE VIEW bad_macro_view AS SELECT add_one(1) AS a
+
+statement ok
+CREATE VIEW bad_system_view AS SELECT table_name FROM duckdb_tables()
+
+statement ok
+CREATE VIEW bad_syntax_view AS SELECT COLUMNS(lambda c: c = 'a') FROM parent_t
+
+statement ok
+CREATE VIEW bad_operator_view AS SELECT a // 2 AS x FROM parent_t
+
+statement ok
+CREATE VIEW bad_function_view AS SELECT list_sum([a]) AS x FROM parent_t
+
+statement ok
+CREATE VIEW bad_dependent_view AS SELECT * FROM bad_function_view
+
+# indexes
+statement ok
+CREATE INDEX multi_idx ON types_t (i32, t)
+
+statement ok
+CREATE UNIQUE INDEX unique_idx ON types_t (i64)
+
+statement ok
+CREATE UNIQUE INDEX expression_idx ON parent_t ((a + b))
+
+statement ok
+CREATE INDEX function_idx ON types_t ((lower(t)))
+
+statement ok
+CREATE INDEX "quoted ""idx" ON "quoted ""t\" ("a ""b", Upper)
+
+statement ok
+CREATE UNIQUE INDEX bad_unique_idx ON types_t ((lower(t)))
+
+statement ok
+CREATE INDEX bad_function_idx ON types_t ((hash(t)))
+
+statement ok
+CREATE TRIGGER trg AFTER INSERT ON types_t FOR EACH STATEMENT INSERT INTO parent_t VALUES (100, 100)
+
+# comments
+statement ok
+COMMENT ON TABLE types_t IS 'it''s a comment'
+
+statement ok
+COMMENT ON COLUMN types_t.i32 IS 'column comment'
+
+statement ok
+COMMENT ON INDEX multi_idx IS 'index comment'
+
+statement ok
+COMMENT ON VIEW z_view IS 'view comment'
+
+statement ok
+COMMENT ON COLUMN z_view.x IS 'view column comment'
+
+statement ok
+COMMENT ON SEQUENCE seq IS 'sequence comment'
+
+statement ok
+COMMENT ON TYPE mood IS 'type comment'
+
+statement ok
+USE memory
+
+statement ok
+ATTACH 'dbname=duckdb_copy_d2p' AS s (TYPE POSTGRES)
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE d TO s
+
+# everything that was not copied is reported
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs()
+WHERE message LIKE 'COPY FROM DATABASE: %' ORDER BY ALL
+----
+column "bad_random" of table "defaults_t" is copied without its default value: random() is not a constant
+column "mp" of table "nested_t" is copied as TEXT: Postgres does not have the type MAP
+column "nc" of table "constraints_t" is copied without its collation
+column "tm_ns" of table "types_t" is copied with a precision of microseconds
+column "ts_ns" of table "types_t" is copied with a precision of microseconds
+column "um" of table "nested_t" is copied as TEXT: no copied ENUM type has the same values
+column "un" of table "nested_t" is copied as TEXT: Postgres does not have the type UNION
+column "us" of table "nested_t" is copied as TEXT: no copied STRUCT type has the same fields
+generated column "g" of table "generated_t" is copied as a regular column
+skipped index "bad_function_idx": function hash(text) does not exist
+skipped index "bad_unique_idx": Postgres can evaluate lower(t) differently
+skipped macro "add_one": DuckDB macros cannot be copied
+skipped macro "table_macro": DuckDB macros cannot be copied
+skipped schema "pg_reserved": Postgres reserves this name for its system schemas, its objects are not copied
+skipped table "this_name_of_a_table_is_longer_than_the_63_characters_that_postgres_allows": its name is too long
+skipped the rows of table "this_name_of_a_table_is_longer_than_the_63_characters_that_postgres_allows": the table does not exist in the target database
+skipped trigger "trg": DuckDB triggers cannot be copied
+skipped type "int_alias": it is an alias, its columns are copied with the type INTEGER
+skipped view "bad_dependent_view": it uses "bad_function_view", which is not copied
+skipped view "bad_function_view": function list_value(integer) does not exist
+skipped view "bad_macro_view": it uses the macro "add_one"
+skipped view "bad_operator_view": (a // 2) cannot be translated to Postgres
+skipped view "bad_syntax_view": syntax error at or near ","
+skipped view "bad_system_view": function duckdb_tables() does not exist
+table "constraints_t" is copied without the constraint CHECK(((a / 2) > 0.4)): Postgres can evaluate it differently
+table "constraints_t" is copied without the constraint CHECK(regexp_matches(t, 'x')): Postgres can evaluate it differently
+view "fallback_view" is copied, but Postgres can evaluate it differently
+
+statement ok
+CALL disable_logging()
+
+# the copy does not depend on the source
+statement ok
+DETACH d
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=duckdb_copy_d2p' AS s (TYPE POSTGRES)
+
+query III
+SELECT * FROM postgres_query('s', $$SELECT n.nspname::text, c.relname::text, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY n.nspname COLLATE "C", c.relname COLLATE "C"$$)
+----
+other	exhausted_seq	S
+other	other_idx	i
+other	other_t	r
+other	other_v	v
+public	a_view	v
+public	constraints_t	r
+public	constraints_t_a_t_key	i
+public	constraints_t_b_key	i
+public	constraints_t_pkey	i
+public	cte_view	v
+public	defaults_t	r
+public	division_view	v
+public	down_seq	S
+public	expression_idx	i
+public	fallback_view	v
+public	function_idx	i
+public	generated_t	r
+public	multi_idx	i
+public	nested	c
+public	nested_t	r
+public	nulls_view	v
+public	other_schema_view	v
+public	pair	c
+public	parent_t	r
+public	parent_t_pkey	i
+public	quoted "idx	i
+public	quoted "t\	r
+public	quoted "t\_pkey	i
+public	self_t	r
+public	self_t_pkey	i
+public	seq	S
+public	text_view	v
+public	types_t	r
+public	unique_idx	i
+public	upper_view	v
+public	z_view	v
+
+query I
+SELECT * FROM postgres_query('s', $$SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY 1$$)
+----
+empty_schema
+other
+public
+
+query II
+SELECT * FROM postgres_query('s', $$SELECT a.attname::text, format_type(a.atttypid, a.atttypmod)::text FROM pg_attribute a
+	WHERE a.attrelid IN ('types_t'::regclass, 'nested_t'::regclass) AND a.attnum > 0 ORDER BY a.attrelid, a.attnum$$)
+----
+id	integer
+m	mood
+om	other.mood
+um	text
+l	integer[]
+ll	integer[]
+a	integer[]
+hl	numeric(39,0)[]
+tl	text[]
+ml	mood[]
+p	pair
+n	nested
+pl	pair[]
+us	text
+mp	text
+un	text
+bl	boolean
+i8	smallint
+i16	smallint
+i32	integer
+i64	bigint
+i128	numeric(39,0)
+u8	smallint
+u16	integer
+u32	bigint
+u64	numeric(20,0)
+u128	numeric(39,0)
+f	real
+d	double precision
+n	numeric(10,2)
+n38	numeric(38,35)
+big	numeric
+t	text
+j	json
+b	bytea
+dt	date
+tm	time without time zone
+tm_ns	time without time zone
+tm_tz	time with time zone
+ts	timestamp without time zone
+ts_s	timestamp without time zone
+ts_ms	timestamp without time zone
+ts_ns	timestamp without time zone
+ts_tz	timestamp with time zone
+iv	interval
+u	uuid
+bits	bit varying
+ia	integer
+
+query IIIIIIIIIIIIIIIIIIIIIIIIIIIII
+SELECT * EXCLUDE (i128, u128, big) FROM s.types_t WHERE bl
+----
+true	-128	-32768	2	9223372036854775807	255	65535	4294967295	18446744073709551615	1.5	2.5	3.25	1.00000000000000000000000000000000001	te\xt'"🦆	{"a": [1, "x"]}	\x00\xFF\x27	2020-01-02	03:04:05.123456	03:04:05.123457	03:04:05+02	2020-01-02 03:04:05.123456	2020-01-02 03:04:05	2020-01-02 03:04:05.123	2020-01-02 03:04:05.123457	2020-01-02 03:04:05+00	1 month 2 days 00:00:03	00000000-0000-0000-0000-000000000001	101	7
+
+# these are stored exactly, but are read as DOUBLE
+query III
+SELECT * FROM postgres_query('s', 'SELECT i128::text, u128::text, big::text FROM types_t WHERE bl')
+----
+-170141183460469231731687303715884105727	340282366920938463463374607431768211455	1234567890123456789012345678901234567890123456789
+
+query II
+SELECT count(*), count(i32) FROM s.types_t
+----
+2	1
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM postgres_query('s', 'SELECT id, m::text, om::text, um, l::text, ll::text, a::text, hl::text, tl::text, ml::text, p::text, n::text, pl::text, us, mp, un FROM nested_t ORDER BY id')
+----
+1	it's sad	other	unknown	{1,NULL,2}	{{1,2},{3,4}}	{5,6}	{170141183460469231731687303715884105727}	{"a,b","{\"",NULL,"NULL"}	{happy}	(1,1234567890123456789012345678901234567.8)	("(2,2.5)",happy,{7})	{"(3,)"}	{'z': 5}	{6=v}	8
+2	NULL	NULL	NULL	{}	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+query IIIIII
+SELECT * FROM postgres_query('s', $$SELECT sequencename::text, start_value, min_value, max_value, increment_by, cycle::text FROM pg_sequences ORDER BY 1$$)
+----
+down_seq	-1	-100	-1	-1	false
+exhausted_seq	1	1	2	1	false
+seq	10	1	100	5	true
+
+query II
+SELECT * FROM postgres_query('s', $$SELECT nextval('seq'), nextval('down_seq')$$)
+----
+25	-1
+
+statement error
+SELECT * FROM postgres_query('s', $$SELECT nextval('other.exhausted_seq')$$)
+----
+reached maximum value
+
+# NULL is not replaced with the default value of the column
+query IIIIIIIIIIIIIIIIII
+SELECT id, i, bl, e, t, b, r, dt, l, n, m, p, ts IS NULL, ts2, today IS NULL, u IS NULL, s, bad_random IS NULL FROM s.defaults_t ORDER BY id
+----
+1	5	true	3	it's \ b	\x00\xFF	nan	2020-01-02	[1, 2]	NULL	it's sad	{'x': 1, 'Y y': 2.5}	false	2020-01-02 03:04:05	false	false	20	false
+3	NULL	true	3	NULL	\x00\xFF	nan	2020-01-02	[1, 2]	NULL	it's sad	{'x': 1, 'Y y': 2.5}	false	2020-01-02 03:04:05	false	false	NULL	false
+
+# the defaults are the ones of Postgres
+statement ok
+CALL postgres_execute('s', 'INSERT INTO defaults_t (id) VALUES (2)')
+
+query IIIIIIIIIIIIIIIIII
+SELECT id, i, bl, e, t, b, r, dt, l, n, m, p, ts > TIMESTAMP '2025-01-01', ts2, today > DATE '2025-01-01', u IS NULL, s, bad_random FROM s.defaults_t WHERE id = 2
+----
+2	5	true	3	it's \ b	\x00\xFF	nan	2020-01-02	[1, 2]	NULL	it's sad	{'x': 1, 'Y y': 2.5}	true	2020-01-02 03:04:05	true	false	30	NULL
+
+query II
+SELECT * FROM postgres_query('s', $$SELECT conrelid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint
+	WHERE conrelid <> 0 AND contype <> 'n' AND connamespace::regnamespace::text !~ '^(pg_|information_schema)' ORDER BY 1, 2$$)
+----
+"quoted ""t\"	PRIMARY KEY ("a ""b")
+constraints_t	CHECK ((((length(t) < 5) AND ((t COLLATE "C") < ('z'::text COLLATE "C")) AND (t ~~ like_escape('%x\%'::text, ''::text))) OR (NOT (t = ''::text))))
+constraints_t	CHECK (((a > 0) AND ((b >= 0) AND (b <= 10))))
+constraints_t	CHECK (((t = ANY (ARRAY['x'::text, 'X'::text])) OR (t IS NULL)))
+constraints_t	CHECK ((dt < '2030-01-01'::date))
+constraints_t	CHECK ((n > (9)::numeric))
+constraints_t	FOREIGN KEY (a, b) REFERENCES parent_t(a, b)
+constraints_t	PRIMARY KEY (id)
+constraints_t	UNIQUE (a, t)
+constraints_t	UNIQUE (b)
+parent_t	PRIMARY KEY (a, b)
+self_t	FOREIGN KEY (parent) REFERENCES self_t(id)
+self_t	PRIMARY KEY (id)
+
+query I
+SELECT * FROM postgres_query('s', $$SELECT conrelid::regclass || '.' || attname FROM (SELECT attrelid AS conrelid, attname FROM pg_attribute WHERE attnotnull AND attnum > 0 AND attrelid = 'constraints_t'::regclass) q ORDER BY 1$$)
+----
+constraints_t.a
+constraints_t.id
+
+query I
+SELECT * FROM postgres_query('s', $$SELECT indexdef FROM pg_indexes WHERE indexname LIKE '%idx%' ORDER BY indexname COLLATE "C"$$)
+----
+CREATE UNIQUE INDEX expression_idx ON public.parent_t USING btree (((a + b)))
+CREATE INDEX function_idx ON public.types_t USING btree (lower(t))
+CREATE INDEX multi_idx ON public.types_t USING btree (i32, t)
+CREATE INDEX other_idx ON other.other_t USING btree (i)
+CREATE INDEX "quoted ""idx" ON public."quoted ""t\" USING btree ("a ""b", "Upper")
+CREATE UNIQUE INDEX unique_idx ON public.types_t USING btree (i64)
+
+# the trigger did not fire
+query II
+FROM s.parent_t ORDER BY a
+----
+1	2
+2	3
+
+query IIIIIII
+FROM s.constraints_t
+----
+0	1	2	10.00	2020-01-02	x	X
+
+query III
+SELECT count(*), count(parent), sum(parent) FROM s.self_t
+----
+6000	3000	4498500
+
+query III
+FROM s.generated_t
+----
+1	0.5	10
+
+query III
+FROM s."quoted ""t\"
+----
+1	2	3
+
+query I
+FROM s.other.other_t
+----
+1
+
+# views
+query I
+FROM s.a_view
+----
+3
+
+query II
+FROM s.z_view
+----
+3	te\xt'"🦆
+
+query II
+FROM s.other_schema_view
+----
+1	2
+
+query II
+FROM s.cte_view
+----
+1	2
+2	3
+
+query II
+FROM s.division_view ORDER BY 1
+----
+0.5	0.3
+1.0	0.7
+
+query I
+SELECT "Up" FROM s.upper_view
+----
+3
+
+query I
+FROM s.nulls_view
+----
+2
+
+query II
+FROM s.text_view
+----
+1	A
+2	B
+
+query IIIIII
+FROM s.fallback_view
+----
+1	0.5	1.1234568	1.0	x	1
+2	1.0	2.1234567	2.0	x	2
+
+query I
+FROM s.other.other_v
+----
+1
+
+# comments
+query III
+SELECT * FROM postgres_query('s', $$SELECT COALESCE(c.relname, t.typname)::text, d.objsubid, d.description FROM pg_description d
+	LEFT JOIN pg_class c ON c.oid = d.objoid AND d.classoid = 'pg_class'::regclass LEFT JOIN pg_type t ON t.oid = d.objoid AND d.classoid = 'pg_type'::regclass
+	WHERE d.description LIKE '%comment' AND d.classoid IN ('pg_class'::regclass, 'pg_type'::regclass) ORDER BY 3$$)
+----
+types_t	4	column comment
+multi_idx	0	index comment
+types_t	0	it's a comment
+seq	0	sequence comment
+mood	0	type comment
+z_view	1	view column comment
+z_view	0	view comment
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('setup', 'DROP DATABASE duckdb_copy_d2p', use_transaction=false)

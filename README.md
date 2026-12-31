@@ -109,6 +109,37 @@ The definitions of the Postgres tables are cached when they are first used. When
 SET pg_check_column_types = false;
 ```
 
+### Copying Databases
+
+A whole database can be copied in both directions:
+
+```sql
+COPY FROM DATABASE postgres_db TO duckdb_db;
+COPY FROM DATABASE duckdb_db TO postgres_db;
+```
+
+`(SCHEMA)` or `(DATA)` at the end of the statement copies only the definitions or only the rows. Objects that the target database cannot represent are skipped, and a warning is written to the DuckDB log for each of them. The `duckdb` shell prints the warnings, other clients can read them after `CALL enable_logging(level = 'warning')` with `FROM duckdb_logs()`.
+
+|                   | Postgres to DuckDB | DuckDB to Postgres |
+|-------------------|--------------------|--------------------|
+| Schemas           | copied (use the `SCHEMA` option of `ATTACH` to choose them) | copied, `main` becomes the default schema (`public`); nested schemas and schemas with a name that starts with `pg_` are skipped |
+| Types             | enums and composite types are copied; domains, ranges and base types are skipped, their columns are copied as text | enums and structs are copied; aliases are skipped, their columns get the underlying type |
+| Sequences         | copied with their current value | copied with their current value |
+| Tables            | copied, also partitioned tables (each partition is a separate table too), inheritance parents (with the rows of the children), foreign tables and populated materialized views, which all become regular tables | copied, columns of types without a Postgres equivalent (`MAP`, `UNION`, ...) are stored as text |
+| Default values    | copied if DuckDB can evaluate them; `serial` and identity columns use a sequence | constant values, `nextval` and the current date and time are copied |
+| Generated columns | become regular columns with the computed values | become regular columns with the computed values |
+| Constraints       | `PRIMARY KEY`, `UNIQUE` and `NOT NULL` are copied; `CHECK`, `FOREIGN KEY` and `EXCLUDE` are not | copied, except for `CHECK` constraints that Postgres can evaluate differently |
+| Collations        | not copied | not copied |
+| Comments          | copied for types, sequences, tables, views, columns and indexes | copied for types, sequences, tables, views, columns and indexes |
+| Views             | copied if they can be translated and DuckDB can bind them | copied if they can be translated and Postgres accepts them |
+| Indexes           | `btree` and `hash` indexes are copied as DuckDB indexes; partial indexes, other index types and expressions that DuckDB cannot bind are skipped | copied, except for expressions that Postgres does not support or, in unique indexes, can evaluate differently |
+| Other objects     | functions, procedures, aggregates, operators, triggers, rules, policies, statistics, extensions, publications, foreign servers, ... are skipped | macros and triggers are skipped |
+
+* The SQL of a view is translated. When a view is copied but can return different results in the target database, a warning says so.
+* `NUMERIC` columns that do not fit into a DuckDB `DECIMAL` (e.g. without a precision) are copied as `DOUBLE`. `SET pg_numeric_as_varchar = true` copies them as text instead.
+* The statement fails, and nothing is copied, if the target already has an object with the same name or if a row cannot be stored in the target, e.g. a string with a zero byte in Postgres. Postgres also rejects strings longer than about 2700 bytes in a `btree` index, and nested lists of different lengths.
+* It needs Postgres 12 or newer. Copying from one Postgres database to another, and copying with Redshift and other Postgres-compatible servers, is not covered by the above.
+
 ### Connection Pooling
 
 By default, the extension opens a new connection whenever none are idle. Behind a transaction-mode pooler (e.g. PgBouncer `pool_mode=transaction`), this can exceed the pooler's own pool size under load and hang. If that applies to you, cap and wait instead:

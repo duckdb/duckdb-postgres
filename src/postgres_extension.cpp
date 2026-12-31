@@ -18,6 +18,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_connection_pool.hpp"
+#include "storage/postgres_copy_database.hpp"
 #include "storage/postgres_optimizer.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/planner/extension_callback.hpp"
@@ -362,6 +363,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	OptimizerExtension postgres_optimizer;
 	postgres_optimizer.optimize_function = PostgresOptimizer::Optimize;
 	OptimizerExtension::Register(config, std::move(postgres_optimizer));
+	PostgresCopyDatabase::Register(config);
 
 	ExtensionCallback::Register(config, make_shared_ptr<PostgresExtensionCallback>());
 	for (auto &connection : ConnectionManager::Get(loader.GetDatabaseInstance()).GetConnectionList()) {
