@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -79,6 +80,12 @@ public:
 	bool IsSink() const override {
 		return true;
 	}
+
+	//! COPY FROM DATABASE: the values are copied as they are, a NULL is not replaced with the default value of its
+	//! column. All the rows are sent in one COPY: a row can have a foreign key to a later row of the same table
+	bool copy_database = false;
+	//! COPY FROM DATABASE: the physical columns that the source does not have, these get their default values
+	unordered_set<idx_t> unspecified_columns;
 
 	bool ParallelSink() const override {
 		return false;

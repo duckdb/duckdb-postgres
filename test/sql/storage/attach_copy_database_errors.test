@@ -1,0 +1,548 @@
+# name: test/sql/storage/attach_copy_database_errors.test
+# description: COPY FROM DATABASE with Postgres - the errors that are not skipped, and copying the schema and the data
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS setup (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_errors WITH (FORCE)', use_transaction=false)
+
+statement ok
+CALL postgres_execute('setup', 'CREATE DATABASE duckdb_copy_errors', use_transaction=false)
+
+statement ok
+ATTACH 'dbname=duckdb_copy_errors' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.a_t (i INTEGER)
+
+statement ok
+INSERT INTO s.a_t VALUES (1)
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW v AS SELECT i FROM a_t')
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement error
+COPY FROM DATABASE s TO s
+----
+FROM and TO databases are the same
+
+statement error
+COPY FROM DATABASE s TO missing_db
+----
+missing_db
+
+# the schema and the data can be copied separately
+statement ok
+COPY FROM DATABASE s TO d (SCHEMA)
+
+query I
+SELECT count(*) FROM d.public.v
+----
+0
+
+statement ok
+COPY FROM DATABASE s TO d (DATA)
+
+query I
+FROM d.public.v
+----
+1
+
+# a name that is taken in the target is an error
+statement error
+COPY FROM DATABASE s TO d
+----
+already exists
+
+statement error
+COPY FROM DATABASE d TO s
+----
+Cannot copy table "a_t": the target Postgres schema "public" has an object with this name
+
+query I
+FROM s.a_t
+----
+1
+
+# nothing is created if one of the names is taken
+statement ok
+ATTACH ':memory:' AS d2
+
+statement ok
+CREATE TABLE d2.a_first (i INTEGER)
+
+statement ok
+CREATE TABLE d2.v (i INTEGER)
+
+statement error
+COPY FROM DATABASE d2 TO s
+----
+Cannot copy table "v": the target Postgres schema "public" has an object with this name
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_class WHERE relname = ''a_first''')
+----
+0
+
+# tables that the target does not have are skipped when only the data is copied
+statement ok
+DROP TABLE d2.v
+
+statement ok
+CREATE TABLE d2.a_t (i INTEGER)
+
+statement ok
+INSERT INTO d2.a_t VALUES (2)
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE d2 TO s (DATA)
+
+statement ok
+CREATE TABLE s.z_t (i INTEGER)
+
+statement ok
+COPY FROM DATABASE s TO d (DATA)
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+COPY FROM DATABASE: skipped the rows of table "a_first": the table does not exist in the target database
+COPY FROM DATABASE: skipped the rows of table "public.z_t": the table does not exist in the target database
+
+statement ok
+CALL disable_logging()
+
+query I
+FROM s.a_t ORDER BY i
+----
+1
+2
+
+query I
+FROM d.public.a_t ORDER BY i
+----
+1
+1
+2
+
+# the target table has other columns
+statement ok
+ALTER TABLE d2.a_t ADD COLUMN j INTEGER
+
+statement error
+COPY FROM DATABASE d2 TO s (DATA)
+----
+does not have the column "j"
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW v; DROP TABLE a_t; CREATE TABLE a_t (h INT DEFAULT 7, j INT, i INT, g INT GENERATED ALWAYS AS (i + 1) STORED)', prepare=false)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+COPY FROM DATABASE d2 TO s (DATA)
+
+query IIII
+SELECT h, i, j, g FROM s.a_t
+----
+7	2	NULL	3
+
+# a row that cannot be copied from Postgres is an error, nothing is copied then
+statement ok
+ATTACH ':memory:' AS d3
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE zz_d AS SELECT NUMERIC(38, 0) ''NaN'' AS n', prepare=false)
+
+statement error
+COPY FROM DATABASE s TO d3
+----
+NaN
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'd3'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE zz_d', prepare=false)
+
+# a row that cannot be copied to Postgres is an error, the whole copy is rolled back
+statement ok
+CREATE TABLE d3.b_t (i INTEGER)
+
+statement ok
+INSERT INTO d3.b_t VALUES (1)
+
+statement ok
+CREATE TABLE d3.c_t (v VARCHAR)
+
+statement ok
+INSERT INTO d3.c_t VALUES ('a' || chr(0))
+
+statement error
+COPY FROM DATABASE d3 TO s
+----
+<REGEX>:.*(null byte|NULL|0x00).*
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_class WHERE relname IN (''b_t'', ''c_t'')')
+----
+0
+
+# a transaction: everything is rolled back
+statement ok
+UPDATE d3.c_t SET v = 'c'
+
+statement ok
+BEGIN
+
+statement ok
+COPY FROM DATABASE d3 TO s
+
+query I
+FROM s.c_t
+----
+c
+
+statement ok
+ROLLBACK
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_class WHERE relname IN (''b_t'', ''c_t'')')
+----
+0
+
+# the state of the session does not change
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET search_path = pg_catalog, public')
+
+statement ok
+ATTACH ':memory:' AS d4
+
+statement ok
+COPY FROM DATABASE s TO d4
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT current_setting(''search_path'')')
+----
+pg_catalog, public
+
+statement ok
+ROLLBACK
+
+# a list of schemas
+statement ok
+CREATE SCHEMA d3.other
+
+statement ok
+CREATE TABLE d3.other.n_t (i INTEGER)
+
+statement ok
+CREATE SCHEMA d3.parent
+
+statement ok
+CREATE SCHEMA d3.parent.child
+
+statement ok
+CREATE TABLE d3.parent.child.n_t (i INTEGER)
+
+statement ok
+ATTACH 'dbname=duckdb_copy_errors' AS one_schema (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+COPY FROM DATABASE d3 TO one_schema
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+COPY FROM DATABASE: skipped schema "child": Postgres does not have nested schemas, its objects are not copied
+COPY FROM DATABASE: skipped schema "other": the target database is attached with a list of schemas without this one, its objects are not copied
+COPY FROM DATABASE: skipped schema "parent": the target database is attached with a list of schemas without this one, its objects are not copied
+
+query I
+FROM s.c_t
+----
+c
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA hidden; CREATE TABLE hidden.h_t AS SELECT 1 AS i', prepare=false)
+
+statement ok
+ATTACH ':memory:' AS d5
+
+statement ok
+COPY FROM DATABASE one_schema TO d5
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'd5' ORDER BY ALL
+----
+public	a_t
+public	b_t
+public	c_t
+public	z_t
+
+statement ok
+DETACH one_schema
+
+# two schemas that are copied to the same one
+statement ok
+CREATE SCHEMA d3."public"
+
+statement ok
+CREATE VIEW d3."public".c_t AS SELECT 1 AS i
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE b_t; DROP TABLE c_t; DROP SCHEMA hidden CASCADE', prepare=false)
+
+statement error
+COPY FROM DATABASE d3 TO s
+----
+two schemas are copied to
+
+statement ok
+DROP SCHEMA d3."public" CASCADE
+
+# a read-only target
+statement ok
+ATTACH 'dbname=duckdb_copy_errors' AS ro (TYPE POSTGRES, READ_ONLY)
+
+statement error
+COPY FROM DATABASE d3 TO ro
+----
+read-only
+
+statement ok
+DETACH ro
+
+# objects that the user cannot read are skipped
+statement ok
+CALL postgres_execute('setup', 'DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ''duckdb_copy_user'') THEN CREATE ROLE duckdb_copy_user; END IF; END $$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE private_seq; CREATE TABLE private_t (i INTEGER)', prepare=false)
+
+statement ok
+CALL postgres_execute('s', 'GRANT SELECT ON a_t, z_t, private_t TO duckdb_copy_user')
+
+statement ok
+ATTACH ':memory:' AS d6
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL ROLE duckdb_copy_user')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+COPY FROM DATABASE s TO d6
+
+statement ok
+COMMIT
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE: sequence%'
+----
+COPY FROM DATABASE: sequence "public.private_seq" starts from its first value: the user does not have the privilege to read its current value
+
+statement ok
+CALL postgres_execute('s', 'REVOKE SELECT ON private_t FROM duckdb_copy_user')
+
+statement ok
+ATTACH ':memory:' AS d7
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL ROLE duckdb_copy_user')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+COPY FROM DATABASE s TO d7
+
+statement ok
+COMMIT
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE: skipped%'
+----
+COPY FROM DATABASE: skipped table "public.private_t": the user does not have the privilege to read it
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'd7' ORDER BY ALL
+----
+a_t
+z_t
+
+# a user that cannot create tables
+statement ok
+CALL postgres_execute('s', 'REVOKE CREATE ON SCHEMA public FROM PUBLIC')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL ROLE duckdb_copy_user')
+
+statement error
+COPY FROM DATABASE d3 TO s
+----
+permission denied
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'DROP SEQUENCE private_seq; DROP TABLE private_t; REVOKE SELECT ON a_t, z_t FROM duckdb_copy_user; DROP ROLE duckdb_copy_user', prepare=false)
+
+statement ok
+CALL disable_logging()
+
+# the settings that change how Postgres is read and written
+statement ok
+CREATE TABLE d3.values_t AS SELECT 'NULL' AS v, ['NULL', NULL, 'a\"b'] AS l, 1.5::DECIMAL(5, 2) AS n, '\xFF\x00'::BLOB AS b
+
+foreach setting pg_use_binary_copy=false pg_enable_remote_pushdown=false pg_numeric_as_varchar=true
+
+statement ok
+SET {setting}
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS values_t, b_t, c_t; DROP SCHEMA IF EXISTS other CASCADE; DROP SCHEMA IF EXISTS child CASCADE; DROP SCHEMA IF EXISTS parent CASCADE', prepare=false)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+COPY FROM DATABASE d3 TO s
+
+statement ok
+ATTACH ':memory:' AS back
+
+statement ok
+COPY FROM DATABASE s TO back
+
+query I
+SELECT count(*) FROM (FROM back.public.values_t EXCEPT FROM d3.values_t)
+----
+0
+
+statement ok
+DETACH back
+
+endloop
+
+statement ok
+RESET pg_use_binary_copy
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+RESET pg_numeric_as_varchar
+
+# without COPY
+statement ok
+SET pg_use_text_protocol=true
+
+statement ok
+ATTACH ':memory:' AS back
+
+statement ok
+COPY FROM DATABASE s TO back
+
+query I
+SELECT count(*) FROM (FROM back.public.values_t EXCEPT FROM d3.values_t)
+----
+0
+
+statement ok
+DROP TABLE s.values_t
+
+statement error
+COPY FROM DATABASE d3 TO s (SCHEMA)
+----
+Cannot copy table "b_t": the target Postgres schema "public" has an object with this name
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS b_t, c_t; DROP SCHEMA IF EXISTS other CASCADE; DROP SCHEMA IF EXISTS child CASCADE; DROP SCHEMA IF EXISTS parent CASCADE', prepare=false)
+
+statement ok
+DROP TABLE d3.values_t
+
+statement ok
+COPY FROM DATABASE d3 TO s
+
+query I
+FROM s.c_t
+----
+c
+
+statement ok
+RESET pg_use_text_protocol
+
+# empty databases
+statement ok
+ATTACH ':memory:' AS empty_d
+
+statement ok
+COPY FROM DATABASE empty_d TO s
+
+statement ok
+CALL postgres_execute('setup', 'CREATE DATABASE duckdb_copy_errors_new', use_transaction=false)
+
+statement ok
+ATTACH 'dbname=duckdb_copy_errors_new' AS empty_s (TYPE POSTGRES)
+
+statement ok
+COPY FROM DATABASE empty_s TO empty_d
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'empty_d'
+----
+0
+
+# cleanup
+statement ok
+DETACH empty_s
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('setup', 'DROP DATABASE duckdb_copy_errors', use_transaction=false)
+
+statement ok
+CALL postgres_execute('setup', 'DROP DATABASE duckdb_copy_errors_new', use_transaction=false)
